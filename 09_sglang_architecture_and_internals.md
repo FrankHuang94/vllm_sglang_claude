@@ -1,656 +1,1111 @@
-# SGLang Runtime Architecture — Components, Communication, and Execution
+# SGLang Runtime Architecture: Components, Communication, and Execution
 
-> **PRIMARY reference file.** This file dissects SGLang's runtime: the multi-process architecture (TokenizerManager, Scheduler, model executors), ZeroMQ and shared-memory communication, the attention backend abstraction (FlashInfer, Triton, CUDA-graph), CUDA-graph capture and replay, the continuous-batching implementation, data-parallel attention for long context, and CUDA stream management. Prerequisites: File 08 (RadixAttention and the frontend the runtime executes), File 04 (scheduling concepts), File 05 (distributed), File 10 (kernels, referenced throughout).
+> **Audience & scope:** A PRIMARY reference on how SGLang turns a request into tokens: its processes and messages, the scheduler loop and its overlapped variant, batch formation and admission, the model runner, CUDA graphs, attention backends, parallel execution, and the features built on this base. The cache itself is covered in File 08.
+>
+> **Checked against:** SGLang 1.0.1 source (`python/sglang/srt/`, abbreviated `srt/` below) and its documentation. Last revised 2026-12-29.
 
 ---
 
 ## Table of Contents
 
-1. Design Philosophy: Off the Critical Path
-2. Multi-Process Architecture
-3. ZeroMQ Communication Patterns
-4. Shared-Memory Batch Transfer
-5. The Scheduler Process
-6. The Model Executor
-7. Attention Backend Architecture
-8. CUDA Graph Capture and Replay
-9. Continuous Batching Implementation
-10. The Overlap Scheduler
-11. DP Attention for Long Context
-12. CUDA Stream Management
-13. Custom Kernels
+- 1. The Design in One Page
+- 2. Processes
+- 3. Messages
+- 4. The Front: HTTP, Rust, and gRPC
+- 5. The Scheduler Loop
+- 6. What the CPU Does Between Two Steps
+- 7. The Overlap Scheduler
+- 8. Requests and Batches
+- 9. Choosing the Next Batch
+- 10. Admission: How Many Requests Fit?
+- 11. Retraction
+- 12. A Request's Timeline
+- 13. The Model Runner
+- 14. Memory Accounting
+- 15. Attention Backends
+- 16. Other Kernels
+- 17. CUDA Graphs for Decoding
+- 18. CUDA Graphs for Prefill
+- 19. Sampling
+- 20. Streaming Back
+- 21. Loading Weights
+- 22. Tensor Parallelism in the Runtime
+- 23. Data Parallelism: Two Kinds
+- 24. Pipeline Parallelism
+- 25. Disaggregation
+- 26. Mixture-of-Experts Execution
+- 27. Reinforcement Learning and Weight Updates
+- 28. Speculative Decoding in the Runtime
+- 29. Long Contexts
+- 30. Beyond Text
+- 31. A Step-Time Budget
+- 32. Reading the Log
+- 33. Benchmarks and Profiling
+- 34. When Things Go Wrong
+- 35. Two Tuning Recipes
+- 36. SGLang and vLLM Compared
+- 37. Configuration Reference
+- 38. Frequently Asked Questions
+- 39. Finding Your Way in the Code
+- 40. Key Takeaways
+- 41. Source Pointers
 
 ---
 
-## 1. Design Philosophy: Off the Critical Path
+## 1. The Design in One Page
 
-SGLang's runtime architecture is organized around one principle: **keep everything that isn't GPU matrix math off the GPU's critical path.** Tokenization, detokenization, HTTP handling, scheduling, and the radix-tree management (File 08) are all CPU work; if they run synchronously between GPU steps, they idle the GPU. SGLang's answer is a **multi-process architecture** with efficient inter-process communication, where the CPU work happens in separate processes overlapped with GPU execution. This is the same insight vLLM's V1 engine arrived at (File 04 §14, File 07 §9) — convergent evolution toward process separation — but SGLang adopted it earlier as a core design choice. The result is that the GPU-bound model executor processes spend their time on the forward pass, while tokenization/scheduling/detokenization proceed concurrently in other processes, communicating through low-overhead channels (ZeroMQ for control, shared memory for bulk data).
+SGLang's runtime is called **SRT**. Its design follows from one observation: at tens of thousands of tokens per second, *Python on the critical path is the enemy*. A GPU step takes 5 to 50 ms. If the CPU spends 5 ms between steps, up to half of the machine is wasted. The answers are:
 
----
+1. **Split the CPU work over processes.** Tokenization, scheduling, and detokenization run in parallel and communicate by messages.
+2. **Overlap the rest with the GPU.** The scheduler prepares step N+1 while the GPU executes step N.
+3. **Make launching cheap.** A CUDA graph replaces hundreds of kernel launches with one.
+4. **Keep the state on the GPU.** Token IDs, sequence lengths, and KV indices live in GPU tensors that kernels update, so the CPU need not send them again.
 
-## 2. Multi-Process Architecture
-
-SGLang's server is a set of cooperating processes:
-
-- **`TokenizerManager`** (main process): handles incoming HTTP requests, tokenizes prompts, and detokenizes outputs. Runs an asyncio event loop to handle many concurrent connections. It's the front door — requests enter here, get tokenized, and are dispatched to the scheduler; generated tokens come back here to be detokenized and streamed to clients.
-- **`Scheduler`** (one process): receives tokenized requests, runs RadixAttention prefix matching (File 08), builds batches via continuous batching, and dispatches work to the model executors. It owns the radix tree and the KV memory pools. It's CPU-bound and not on the GPU's critical path.
-- **Model executor processes** (`TpModelWorker` / `ModelRunner`, one per TP rank/GPU): run the actual model forward pass on the GPU. They receive batch metadata from the scheduler, execute the forward pass (attention, FFN, etc.), and return logits/tokens.
-
-This separation means: HTTP + tokenization (TokenizerManager) || scheduling + RadixAttention (Scheduler) || GPU forward pass (executors) can all proceed concurrently, each in its own process, rather than serialized in one process between GPU calls. The processes communicate via ZeroMQ (control/metadata) and shared memory (bulk batch data) — §§3–4.
-
-### 2.1 Why processes, not threads
-
-Python's Global Interpreter Lock (GIL) prevents true CPU parallelism among threads in one process — two threads can't run Python bytecode simultaneously. So to actually overlap tokenization, scheduling, and the (GPU-launching) executor, SGLang uses separate *processes*, each with its own GIL. This sidesteps the GIL and lets the CPU-bound stages (tokenization, scheduling, detokenization) genuinely run in parallel with each other and with the GPU work. The cost is inter-process communication overhead, which SGLang minimizes with ZeroMQ and shared memory (§§3–4). The process model is also more robust (a crash in one stage is more contained) and language-agnostic (a future C++ scheduler could slot in via the same ZMQ interface).
-
----
-
-## 3. ZeroMQ Communication Patterns
-
-SGLang uses **ZeroMQ (ZMQ)** for inter-process messaging — a high-performance, brokerless messaging library with several socket patterns suited to different flows:
-
-- **PUSH/PULL** for request dispatch: the TokenizerManager PUSHes tokenized requests; the Scheduler PULLs them. This is a load-balanced pipeline pattern — work flows one direction, distributed to the puller.
-- **ROUTER/DEALER** for result return: the Scheduler routes results back to the TokenizerManager (and thus to the right client connection), using the identity-aware ROUTER/DEALER pattern for request/response correlation.
-- **PUB/SUB** for broadcast: control messages that all relevant processes need (e.g. configuration changes, LoRA adapter updates) are published and subscribed.
-
-ZMQ's advantages here: **zero-copy** message passing where possible, **non-blocking** asynchronous I/O (fits the asyncio TokenizerManager), and **language-agnostic** wire protocol (enabling future native-code components). The messages over ZMQ are control/metadata (request descriptors, output tokens, status) — small messages where ZMQ's low overhead shines. The *bulk* data (the batch tensors the executor needs) goes via shared memory (§4), not ZMQ, because copying megabytes of batch tensors through a socket each step would be too slow. This split — ZMQ for control, shared memory for bulk — is the key to low-overhead inter-process communication.
-
----
-
-## 4. Shared-Memory Batch Transfer
-
-The performance-critical communication is the Scheduler → ModelExecutor batch transfer, which happens every step and carries the batch metadata (token IDs, positions, KV block tables/token indices, attention metadata, sampling params).
-
-### 4.1 The problem
-
-Naively passing this batch via pickle + socket each step would incur a CPU memcpy of potentially millions of integers (e.g. 512 requests × thousands of tokens). At hundreds of steps per second, this serialization/copy overhead would dominate and idle the GPU between steps. For a batch of 512 requests × 4096 tokens, that's ~2M integers per step to serialize — far too slow via pickle (which would cost ~500 µs per transfer).
-
-### 4.2 The solution
-
-SGLang uses **shared memory**: the Scheduler writes the batch tensors directly into a shared-memory buffer; the ModelExecutor reads from the *same physical memory* via mmap — **zero copies**. The transfer is just a notification (over ZMQ) that the batch is ready, plus the executor reading the shared buffer. This drops the batch-transfer latency from ~500 µs (pickle+socket) to ~10 µs (shared memory + notification) — a ~50× reduction that keeps the per-step inter-process overhead negligible. Implementations use `multiprocessing.shared_memory` or torch's shared-storage mechanisms (`UntypedStorage.from_file` / shared tensors).
-
-### 4.3 The batch tensor format
-
-The batch is packed into tensors with the ragged-batch metadata (File 02 §20, File 06 §2): sequence lengths, packed token IDs, position IDs, the token→KV mappings (SGLang's `ReqToTokenPool`/`TokenToKVPool` indices, File 08 §9), and the attention metadata (`indptr`-style cumulative lengths for FlashInfer). Variable-length sequences are packed unpadded (the FlashAttention/FlashInfer varlen API consumes this directly), avoiding padding waste. The shared-memory layout is designed so the executor can construct the GPU tensors from it with minimal CPU work — the batch construction (File 04 §38) is itself optimized to be fast and zero-copy where possible.
-
----
-
-## 5. The Scheduler Process
-
-The Scheduler is the heart of the runtime (RadixAttention integration in File 08 §10).
-
-- **Single-threaded event loop:** receives requests (ZMQ PULL from TokenizerManager), runs the scheduling loop, dispatches batches (shared memory + ZMQ notify to executors), receives outputs, and forwards them back (ZMQ to TokenizerManager). Being single-threaded simplifies the radix-tree and memory-pool management — all mutations happen in one loop, avoiding concurrent-modification races (File 08 §22).
-- **Owns RadixAttention and the KV pools:** the radix tree, `ReqToTokenPool`, and `TokenToKVPool` (File 08 §9) live here. Each request triggers a `match_prefix`, allocation for the suffix, and tree updates.
-- **Continuous batching:** builds each step's batch (§9), balancing prefill and decode under the token budget, with cache-aware scheduling (File 08 §10.1).
-- **CPU-bound, off the GPU critical path:** the scheduler's work (matching, allocation, batch construction) runs in its own process, overlapped with the executors' GPU work (especially with the overlap scheduler, §10).
-
-The scheduler is where policy (continuous batching, cache-awareness, chunked prefill, token budget) is implemented — the SGLang analog of vLLM's `Scheduler` (File 04), with RadixAttention woven in.
-
----
-
-## 6. The Model Executor
-
-The model executor processes (one per GPU/TP rank) run the forward pass.
-
-- **`ModelRunner`:** receives the batch metadata (shared memory), constructs the GPU input tensors, runs `model.forward()` (the transformer, using the attention backend §7 and the model's parallel/fused layers, File 06), and returns logits → sampled tokens.
-- **Per-TP-rank:** under tensor parallelism (File 05 §2), one executor process per rank, each holding its weight shard and KV head-shard, communicating via NCCL for the TP collectives. The scheduler dispatches the same batch plan to all ranks (broadcast), which execute in lockstep (File 05 §9.3).
-- **CUDA streams:** the executor manages CUDA streams for overlapping compute with memory copies and (in some configurations) with the next step's preparation (§12).
-- **CUDA graphs:** for decode batches of captured sizes, the executor replays a pre-captured CUDA graph instead of eager execution (§8), eliminating per-kernel launch overhead.
-
-The executor is purely a GPU-work component — it receives a plan and executes it, returning results. This clean role (the scheduler decides, the executor executes) mirrors vLLM's worker design (File 05 §25) and is what lets the executor be CUDA-graph-captured and tightly optimized while the scheduler's CPU logic runs elsewhere.
-
----
-
-## 7. Attention Backend Architecture
-
-SGLang abstracts attention behind an `AttentionBackend` interface with multiple implementations, selected by hardware and configuration (`--attention-backend`).
-
-### 7.1 FlashInfer backend (default on NVIDIA)
-
-The default high-performance backend on H100/A100 is **FlashInfer** (Ye et al., arXiv 2501.01005, File 10) — a library of optimized attention kernels purpose-built for LLM serving:
-
-- **Paged KV:** attention over the token-granular paged KV cache (File 08 §9), gathering K/V via the page/token indices.
-- **Variable-length batches:** the `indptr` (cumulative-length) API handles ragged batches mixing prefill (multi-token queries) and decode (single-token queries) without padding (File 02 §20).
-- **Specialized wrappers:** `BatchPrefillWithPagedKVCacheWrapper` for prefill and `BatchDecodeWithPagedKVCacheWrapper` for decode — each optimized for its shape regime (prefill: many queries, compute-bound; decode: one query, memory-bound). `begin_forward()`/`end_forward()` manage the wrapper's workspace state.
-- **GQA-optimized:** reads each shared KV head once per group (File 02 §28), preserving GQA's bandwidth saving.
-
-FlashInfer is significantly faster than naive paged attention on H100 (File 03 §16.4), which is why it's the default for both SGLang and vLLM on NVIDIA. Its workspace-buffer model requires allocating scratch space, managed by the backend.
-
-### 7.2 Triton backend
-
-A pure-**Triton** (File 10 §Triton) implementation of the attention kernels (`triton_attn_fwd` for prefill, etc.), JIT-compiled. It's the fallback for hardware where FlashInfer isn't available — notably **AMD ROCm** (HIP Triton, File 16) — and reaches ~80% of FlashInfer's CUDA performance. The Triton backend also serves as a portable reference and a base for implementing novel attention variants not yet in FlashInfer.
-
-### 7.3 The torch (reference) backend
-
-A pure-PyTorch reference implementation — correct but slow (no kernel fusion, materializes intermediate tensors). Used for debugging and correctness validation, not production.
-
-### 7.4 Backend selection
-
-SGLang auto-selects based on hardware (FlashInfer on supported NVIDIA, Triton on ROCm or as fallback) and the model (MLA, certain variants may need specific handling). `--attention-backend flashinfer|triton|torch` overrides. For production NVIDIA deployments, FlashInfer is the choice; the backend determines the exact metadata layout the scheduler/executor must produce (File 06 §13). A mismatch between the backend's page-size expectations and the configured KV block granularity surfaces as errors or slowdowns (File 03 §13).
-
----
-
-## 8. CUDA Graph Capture and Replay
-
-CUDA graphs are one of SGLang's most impactful performance features, especially for decode.
-
-### 8.1 What CUDA graphs do
-
-A CUDA graph captures a sequence of GPU operations (kernel launches, memory ops, collectives) as a single replayable unit. Replaying the graph re-issues all those operations with **one launch** instead of one launch per kernel. This eliminates the per-kernel **launch overhead** (~5 µs/kernel), which for a decode step with ~100+ kernels (matmuls, attention, norms, AllReduces) is `100 × 5 µs = ~500 µs` of pure overhead — a large fraction of a fast decode step. CUDA graphs cut this to a single replay launch, giving **2–3× speedup for small-batch decode** where launch overhead dominates relative to the small compute (File 02 §15, File 04 §31).
-
-### 8.2 The static-shape requirement
-
-CUDA graphs require **fixed tensor shapes** at capture time — a graph captured for batch size 16 only replays for batch size 16. For decode, `seq_len = 1` per sequence (one new token), so the only varying dimension is the batch size (number of running sequences). SGLang captures graphs for a **ladder of batch sizes** (1, 2, 4, 8, 16, 32, …, up to a max), and at runtime **pads** the actual batch up to the nearest captured size and replays that graph (trimming the padding's output). Prefill, with its variable sequence lengths, is harder to graph and typically runs eager; decode is the graph-captured path (File 04 §31). This is why chunked prefill's predictable step structure (File 04 §7.5) helps — it keeps steps decode-dominated and graph-friendly.
-
-### 8.3 TP and CUDA graphs
-
-Under tensor parallelism, the NCCL AllReduces (File 05 §2.4) must be *inside* the captured graph, or the graph would replay the matmuls but not the collectives. CUDA-graph-compatible NCCL (CUDA 11.3+) allows capturing collectives, but requires all ranks to capture **simultaneously** with communicators initialized beforehand (File 05 §30). SGLang captures the decode graph including the TP AllReduces, so a replay performs the full distributed decode step with no per-kernel launch overhead — a big win for TP decode, which is full of small kernels and AllReduces.
-
-### 8.4 The CudaGraphRunner
-
-SGLang's `CudaGraphRunner` (conceptually): at startup, `capture()` profiles the batch sizes and captures a graph for each; at runtime, `replay(batch)` pads the input to the nearest captured size, replays, and trims the output. If a batch size exceeds the max captured (or graphs are disabled), it falls back to eager mode. Memory cost: each captured graph holds a snapshot of GPU memory state (~tens to ~100 MB per graph), so capturing many batch sizes costs memory — a trade-off between graph coverage (more sizes captured → fewer eager fallbacks) and memory. The captured set is tuned to cover the common decode batch sizes. CUDA graphs are most beneficial for small models and small batches (where launch overhead is relatively large) and for TP decode (many AllReduces); their benefit shrinks for large models with long compute-heavy steps (where launch overhead is a small fraction).
-
----
-
-## 9. Continuous Batching Implementation
-
-SGLang's `Scheduler.schedule()` loop (RadixAttention integration in File 08 §10):
-
-1. **Check the waiting queue** for new requests.
-2. **For each new request:** run RadixAttention `match_prefix` to compute the prefix-hit length (File 08 §5).
-3. **Optionally sort** by prefix-hit length (cache-aware scheduling, favoring cache-warm requests, File 08 §24).
-4. **Allocate KV** (token slots in `TokenToKVPool`) for the non-cached suffix only.
-5. **Merge** prefill and decode requests into one batch (varlen, File 02 §20).
-6. **Enforce the token budget:** `max_total_num_tokens` per step bounds compute/memory.
-7. **Build the `ModelWorkerBatch`** (the batch metadata) and dispatch via shared memory to the executors.
-
-### 9.1 Running-batch management
-
-A `running_batch` holds the active `Req` objects. After each step: update each `Req` (append the new token, check stop conditions, extend its radix-tree path, update its token→KV mapping), remove finished `Req`s (decrement ref_counts, File 08 §4.3), and promote from the waiting queue if budget allows. The state machine (`Waiting`, `Running`-prefill, `Running`-decode, `Finished`) mirrors vLLM's (File 03 §12, File 04 §12.4), with abort handling on client disconnect (File 04 §28).
-
-### 9.2 Token budget enforcement
-
-`max_total_num_tokens` (and `--max-running-requests`) bound the per-step work, preventing OOM and latency spikes. Decode tokens = number of running sequences (1 each); prefill tokens = the remaining budget, allocated to admitting/chunking new requests. As more requests enter decode, less budget remains for prefill — the same prefill/decode budget tension as vLLM (File 04 §6.3), managed with chunked prefill (`--chunked-prefill-size`).
-
----
-
-## 10. The Overlap Scheduler
-
-SGLang's **overlap scheduler** is a key performance feature that hides scheduling/CPU overhead behind GPU execution — the same idea as vLLM's async scheduling (File 04 §11.3) but a defining part of SGLang's design.
-
-### 10.1 The problem
-
-Even with the scheduler in its own process (§5), there's a dependency: planning step `t+1` requires knowing step `t`'s output (which token each sequence generated, whether any stopped, how the radix tree changed). Naively, the scheduler waits for the GPU to finish step `t`, processes the results, then plans `t+1` — serializing CPU scheduling and GPU compute, idling the GPU during the CPU work.
-
-### 10.2 The overlap
-
-The overlap scheduler **plans step `t+1` while the GPU executes step `t`**. It optimistically prepares the next batch (most of the batch composition is known — the running sequences continue, new requests can be admitted) before step `t`'s results arrive, then reconciles with the actual results (which sequences finished, what tokens were produced) when they do. By the time the GPU finishes step `t`, step `t+1` is largely prepared and can launch with minimal delay. This hides the scheduler's CPU latency (matching, allocation, batch construction) behind the GPU's compute, so the GPU stays busy step after step rather than stalling for CPU scheduling. The effect is largest for fast steps (small models, small batches, CUDA-graph decode) where the scheduler overhead would otherwise be a large fraction of step time (File 04 §35's analysis).
-
-### 10.3 The reconciliation challenge
-
-The complication is that some of step `t+1`'s plan depends on step `t`'s results — specifically, which sequences stopped (freeing their slots) and the new tokens (extending the radix tree, affecting future matches). The overlap scheduler handles this by preparing the parts that don't depend on `t`'s output and reconciling the dependent parts when results arrive — accepting a small amount of speculative preparation that's occasionally adjusted. This is more complex than synchronous scheduling but recovers the GPU idle time. Combined with the process separation (§2) and shared-memory transfer (§4), the overlap scheduler is why SGLang achieves low per-step overhead — the GPU executors stay saturated while tokenization, scheduling, and detokenization proceed concurrently in other processes.
-
----
-
-## 11. DP Attention for Long Context and MoE
-
-SGLang's `--enable-dp-attention` implements **data-parallel attention**, useful in two scenarios.
-
-### 11.1 For MoE models
-
-For MoE models (File 02 §4.2, File 05 §5), the experts dominate compute and are expert-parallel (EP), while attention is comparatively cheap. Tensor-parallelizing the attention (splitting its heads across ranks) incurs AllReduce overhead for little benefit. **DP attention** instead *replicates* the attention computation across ranks (each rank computes attention for its share of the *requests*, not a share of the heads), while the experts remain expert-parallel. This avoids the attention AllReduces and can be more efficient for MoE serving where attention isn't the bottleneck. It's distinct from request-level data parallelism (File 05 §7) — here it's attention-specific within a single model deployment. SGLang surfaced this optimization prominently for DeepSeek-style MoE serving.
-
-### 11.2 For very long single sequences
-
-DP attention also addresses very long context (100K+ tokens) where a single sequence's KV doesn't fit comfortably or the attention compute is large (File 05 §6, File 13). The single sequence is partitioned across GPUs (each holds a fraction of K/V), and attention is computed with cross-GPU exchange of K/V (ring-style) and online-softmax combination (File 02 §3.2) — conceptually like ring attention (File 05 §6.2). Each GPU processes its share with ~2× memory headroom for 2 GPUs (proportional for more), enabling contexts that wouldn't fit on one GPU. This makes SGLang capable of extreme long-context serving by spreading the per-sequence attention memory and compute across GPUs.
-
-### 11.3 Implementation
-
-Each GPU processes local Q (full heads, a subset of sequence positions for the long-sequence case, or a subset of requests for the MoE case), fetches K/V from neighbors as needed, and accumulates attention output using the numerically-stable log-sum-exp combination across chunks. The mode is selected by configuration and the workload (MoE serving, or long-context). DP attention is one of the distributed features SGLang shipped aggressively, reflecting its focus on MoE and long-context frontiers.
-
----
-
-## 12. CUDA Stream Management
-
-The model executor uses multiple **CUDA streams** to overlap independent GPU operations, a core technique for keeping the GPU busy (File 05 §34's overlap principle).
-
-- **Main compute stream:** runs the matmuls, attention, and other forward-pass kernels.
-- **Copy stream(s):** handle host↔device transfers — uploading the new token embeddings / batch data (H2D) and downloading output logits (D2H) — concurrently with compute, so transfers don't stall the compute stream.
-- **Event synchronization:** CUDA events (`stream.wait_event`) coordinate dependencies between streams (e.g. compute must wait until the input copy completes). Proper event synchronization ensures correctness while maximizing overlap.
-
-### 12.1 Async tokenization and detokenization
-
-Beyond CUDA streams, the *process-level* overlap (§2) means tokenization (in TokenizerManager) runs concurrently with GPU execution of other requests, and **streaming detokenization** (File 02 §18.2) turns each new token into client-visible text as it's generated — also concurrent with the next step's compute. The detokenizer's incremental state (handling multi-token characters correctly) runs in the TokenizerManager process, off the executor's critical path. This layered overlap — process-level (tokenize/schedule/detokenize concurrent with GPU) and stream-level (copies concurrent with compute) — is how SGLang keeps the GPU as the only thing on the critical path.
-
-### 12.2 Speculative decoding stream overlap
-
-For speculative decoding (File 12), the draft and target model executions can be overlapped on CUDA streams — the draft proposing tokens on one stream while the target verifies on another (where the dependency structure allows), hiding some of the draft's cost behind the target's compute. EAGLE-style speculation (File 12) in SGLang uses such overlap to maximize the speedup.
-
----
-
-## 13. Custom Kernels
-
-SGLang ships custom CUDA/Triton kernels (`sgl-kernel` / `sglang._kernels`, File 10) for operations where fusion or specialization beats generic PyTorch:
-
-- **RoPE fusion:** applying rotary embeddings inside/after the QKV projection (File 02 §5.1), avoiding a separate pass.
-- **RMSNorm:** fused normalize + scale (+ residual), accumulating the sum-of-squares in FP32 (File 02 §13).
-- **SiLU + multiply** for SwiGLU FFN (`act(gate) ⊙ up`, File 02 §24).
-- **Quantized matmuls:** GPTQ Marlin, AWQ, FP8 GEMMs (File 06 §3, File 10).
-- **Sampling kernels:** fused penalty/temperature/top-k/top-p sampling (File 02 §8.5).
-- **Grammar-mask application** for XGrammar (File 08 §11.4) — applying per-sequence allowed-token masks across a heterogeneous batch.
-
-These mirror vLLM's fused kernels (File 06 §17, File 10) — the same set of fusions (RoPE, RMSNorm, SwiGLU, quantized matmul, sampling) because the same bandwidth bottlenecks drive both engines. SGLang and vLLM both increasingly rely on FlashInfer for attention and share kernel ideas; some kernels are developed collaboratively or adopted across engines. The custom kernels are where the per-GPU compute efficiency (File 10) lives, beneath the architecture this file describes.
-
----
-
-## 14. A Full Request-Flow Trace
-
-To see the architecture in motion, trace a request end to end through the processes.
-
-1. **HTTP arrival (TokenizerManager process):** a client POSTs to the OpenAI-compatible endpoint. The TokenizerManager's asyncio loop accepts the connection, applies the chat template (File 07 §11), and **tokenizes** the prompt — CPU work, running concurrently with other requests' processing and with the GPU's current step.
-2. **Dispatch (ZMQ PUSH → Scheduler PULL):** the tokenized request (a small message: token IDs + sampling params + request ID) is PUSHed over ZMQ to the Scheduler. Zero bulk data here — just the request descriptor.
-3. **Scheduling (Scheduler process):** the Scheduler receives the request, runs RadixAttention `match_prefix` (File 08 §5) to find its cached prefix, allocates KV slots for the suffix, and (when budget allows) includes it in the next batch. With the overlap scheduler (§10), this planning happens while the GPU is busy with the prior step.
-4. **Batch dispatch (shared memory + ZMQ notify → Executors):** the Scheduler writes the batch metadata to the shared-memory buffer (§4) and notifies the executor processes over ZMQ. Zero-copy bulk transfer.
-5. **Forward pass (Executor processes, one per GPU):** each executor reads the batch from shared memory, builds GPU tensors, and runs `model.forward()` — using the FlashInfer attention backend (§7), the model's parallel/fused layers (File 06), and (for decode) replaying a CUDA graph (§8). Under TP, the executors run in lockstep with NCCL AllReduces (File 05 §2). The sampler produces the next token.
-6. **Results return (ZMQ → TokenizerManager):** the generated token(s) are sent back (via ZMQ) to the TokenizerManager.
-7. **Detokenization and streaming (TokenizerManager):** the new token is **incrementally detokenized** (File 02 §18.2) — handling multi-token characters correctly — and streamed to the client via SSE (File 07 §13). This runs concurrently with the next step's GPU work.
-8. **Loop:** steps 3–7 repeat each decode step until a stop condition (EOS, max_tokens, stop string), at which point the request's KV is freed (ref-counts decremented, radix-tree nodes become evictable, File 08 §4.3) and the stream is closed.
-
-The key observation: at any instant, the TokenizerManager is tokenizing/detokenizing some requests, the Scheduler is planning the next batch, and the Executors are running the current forward pass — **three stages pipelined across processes**, so the GPU (the expensive resource) stays busy while the CPU work overlaps. This pipelining, enabled by the process separation and the overlap scheduler, is the architectural payoff.
-
----
-
-## 15. The Overlap Scheduler, Worked
-
-Quantify the overlap scheduler's benefit (§10) with a timing example on a fast model where a decode step is 3 ms of GPU time and the scheduler's per-step CPU work (match, allocate, build batch) is 1 ms.
-
-**Without overlap (synchronous):**
 ```
-per step = 3 ms (GPU) + 1 ms (CPU scheduling, GPU idle) = 4 ms
-GPU utilization = 3/4 = 75%
+             HTTP / gRPC / Python
+                     │
+          ┌──────────▼───────────┐
+          │  TokenizerManager    │  templates, tokenization, media, streaming
+          └──────────┬───────────┘
+                     │ ZMQ
+          ┌──────────▼───────────┐        one per GPU:
+          │  Scheduler (rank 0)  │◄─────► Scheduler (rank 1..N−1)
+          │   └ TpWorker         │  requests broadcast to all ranks
+          │      └ ModelRunner   │
+          └──────────┬───────────┘
+                     │ ZMQ (token IDs)
+          ┌──────────▼───────────┐
+          │  DetokenizerManager  │  token IDs → text
+          └──────────┬───────────┘
+                     └──────► back to the TokenizerManager
 ```
 
-**With overlap:**
-```
-the 1 ms CPU scheduling for step t+1 happens during step t's 3 ms GPU work
-per step ≈ max(3 ms GPU, 1 ms CPU) = 3 ms
-GPU utilization ≈ 100%   (CPU work fully hidden)
-throughput gain ≈ 4/3 ≈ 1.33×
-```
-
-The overlap recovers the 25% the GPU would otherwise idle waiting for CPU scheduling. The gain is larger the bigger the CPU/GPU ratio — i.e. for fast steps (small models, small batches, CUDA-graph decode where GPU time is short) the scheduler's fixed CPU cost is a larger fraction, so hiding it matters more. For large models with long compute-heavy steps (tens of ms), the 1 ms scheduling is already a small fraction and the overlap matters less — but it never hurts. This is the same analysis as vLLM's multi-step vs async (File 04 §35); SGLang's overlap scheduler is the "async" approach (hide CPU behind GPU) rather than the "multi-step" approach (amortize CPU over many GPU steps), and it preserves responsiveness (no blindness window, unlike multi-step). Combined with shared-memory transfer (§4, ~10 µs vs ~500 µs) and process separation (tokenize/detokenize concurrent), SGLang minimizes every non-GPU overhead, approaching the ideal where the GPU forward pass is the only thing on the critical path.
-
 ---
 
-## 16. CUDA-Graph Coverage and Memory Analysis
+## 2. Processes
 
-The CUDA-graph batch-size ladder (§8.2) involves a coverage/memory trade-off worth quantifying.
-
-Suppose decode batch sizes in production range from 1 to 256. Capturing a graph for every size (256 graphs) would cover all cases (no eager fallback) but cost `256 × ~50 MB ≈ 12.8 GB` of memory for graph snapshots — prohibitive. Capturing a geometric ladder (1, 2, 4, 8, 16, 32, 64, 128, 256 — 9 graphs) costs `9 × ~50 MB ≈ 450 MB` and covers all sizes with padding (a batch of 40 pads up to 64's graph). The padding wastes some compute (running 64's graph for 40 real sequences — 24 wasted "slots"), but the launch-overhead saving dominates for small batches. The ladder spacing trades padding waste (finer ladder → less padding) against memory (finer ladder → more graphs). A geometric ladder is a good default: padding waste is at most ~2× the batch (worst case just above a captured size), bounded and acceptable for the launch-overhead win.
-
-For batches exceeding the max captured size (256 here), the executor falls back to **eager mode** (no graph) — correct but slower (full launch overhead). So the max captured size should cover the typical operating range; rare larger batches pay the eager cost. The memory for graphs comes out of the budget that would otherwise be KV cache, so there's a second trade-off: more graph coverage vs more KV cache (more concurrency). SGLang's `--cuda-graph-max-bs` and related flags tune this (File 11). The net guidance: capture a geometric ladder up to the expected max decode batch, accepting ~hundreds of MB of graph memory for the 2–3× small-batch decode speedup — a strong trade for decode-heavy or small-model workloads, less impactful for large models where steps are compute-dominated.
-
----
-
-## 17. Process Startup and Initialization
-
-When an SGLang server starts, the processes initialize in a coordinated sequence (the analog of vLLM's warmup, File 07 §19):
-
-1. **Launch processes:** the TokenizerManager, Scheduler, and per-GPU executor processes are spawned, and their ZMQ sockets + shared-memory buffers are wired up.
-2. **Model loading:** each executor loads its shard of the weights (File 05 §18, File 06 §4) — minutes for large models.
-3. **KV pool allocation:** the Scheduler/executors profile memory and allocate the KV pools (`ReqToTokenPool`/`TokenToKVPool`, File 08 §9), sized by `--mem-fraction-static` (File 11). The radix tree is initialized empty.
-4. **CUDA graph capture:** the executors capture decode graphs for the batch-size ladder (§8, §16) — adds startup time and reserves graph memory.
-5. **Warmup:** a few forward passes trigger lazy kernel compilation/autotuning (FlashInfer workspace allocation, Triton JIT) so the first real request doesn't pay that cost.
-6. **Ready:** the server reports healthy and accepts requests.
-
-This startup sequence (load + profile + capture + warmup) takes from tens of seconds (small models) to several minutes (large models with many graphs), the same cold-start consideration as vLLM (File 07 §19) — autoscaling must be proactive because a new replica isn't ready for minutes (File 11 §autoscaling, File 19). The multi-process startup also means the processes must rendezvous (establish ZMQ connections, shared memory) before serving, and a failure in any (e.g. an executor failing to load weights) must be detected and surfaced rather than leaving the server half-initialized.
-
----
-
-## 18. FlashInfer Wrapper Internals
-
-The FlashInfer backend (§7.1) deserves deeper treatment because its design shapes how SGLang executes attention. FlashInfer separates attention into a **plan** phase and a **run** phase:
-
-- **Plan (`begin_forward` / `plan`):** given the batch's structure (the `indptr` arrays encoding each sequence's KV length, the page table, the number of heads), FlashInfer computes a *schedule* — how to partition the work across thread blocks for good GPU occupancy (the split-K-style partitioning for long contexts, File 03 §16.3). This planning is CPU/lightweight-GPU work that can be done once per batch shape and reused.
-- **Run (`forward`):** execute the attention using the plan, gathering paged K/V via the page indices and computing the (online-softmax) attention.
-
-This plan/run split lets SGLang amortize the planning: for CUDA-graph-captured decode (§8), the plan is baked into the graph for each captured batch size, so replay skips re-planning. The **workspace buffer** FlashInfer requires (scratch space for the partitioned reductions) is pre-allocated. The wrappers — `BatchPrefillWithPagedKVCacheWrapper` and `BatchDecodeWithPagedKVCacheWrapper` — encapsulate this state. The decode wrapper is GQA-aware (reads each KV head once per query-head group, File 02 §28), and the prefill wrapper handles the causal-with-cached-prefix attention (prefill tokens attending over cached prefix KV plus their own, File 02 §30). FlashInfer's efficiency on these paged, varlen, GQA workloads — better than the original vLLM paged kernel (File 03 §16.4) — is why it became the default for both engines. SGLang's tight integration with FlashInfer (using its plan/run model, CUDA-graph compatibility, and page layout) is a significant part of its per-GPU performance.
-
----
-
-## 19. The Detokenizer
-
-SGLang separates detokenization into its own concern (a `DetokenizerManager` or detokenization within the TokenizerManager process), reflecting that turning token IDs into streamed text is nontrivial CPU work that must stay off the critical path.
-
-The detokenizer maintains **incremental state** per request (File 02 §18.2): a buffer of recent tokens, a read offset, and a prefix offset. As each new token arrives, it decodes the buffer and emits only the *stable* prefix of the decoded text — the part that cannot change when more tokens arrive. This correctly handles multi-token characters: a single emoji or CJK character may span several tokens, and emitting per-token decodes would produce replacement characters (`�`) or split graphemes. The incremental detokenizer waits until bytes are unambiguously complete before emitting them. It also handles stop-string matching (File 02 §18.3) — checking the decoded suffix against stop strings and truncating precisely at the match (not at a token boundary).
-
-Running detokenization in a separate process (or at least off the executor's path) means it proceeds concurrently with the next GPU step — the executor doesn't wait for text to be produced and streamed. For high-throughput serving with many concurrent streams, this concurrency matters: detokenizing hundreds of streams' tokens each step is real CPU work that would otherwise compete with scheduling or stall the GPU. SGLang's (and vLLM V1's, File 07 §9) separation of the detokenizer is a recognition that even this "trivial" step deserves to be off the critical path.
-
----
-
-## 20. Fault Tolerance Across Processes
-
-The multi-process architecture has implications for reliability (File 05 §22, File 19):
-
-- **Executor failure:** if a model executor process dies (GPU error, OOM), the model replica is down (under TP, all executors are needed). The server must detect this (the Scheduler notices the executor stopped responding) and fail/restart the replica. In-flight requests are lost (no checkpointing for inference). At the fleet level, multiple replicas behind a load balancer provide resilience (File 05 §22, §35).
-- **Scheduler failure:** the Scheduler holds the radix tree and request state; its failure loses that state and requires a restart. It's a single point within a replica.
-- **TokenizerManager failure:** loses in-flight HTTP connections; restart re-establishes the front door.
-- **Detection:** the processes monitor each other (ZMQ heartbeats / liveness); a dead process is detected and the replica is marked unhealthy (failing the `/health` check, File 19) so the load balancer routes around it.
-
-The process model is more robust than a monolith in that a crash is somewhat contained and detectable, but a replica is still all-or-nothing (any process failing takes the replica down). As with vLLM (File 05 §22), the reliability strategy is multiple replicas (DP) for fault tolerance, graceful health-check-driven routing, and load shedding under degradation (File 19). The process boundaries also ease *disaggregation* (File 04 §10, File 15) — separating prefill and decode is more natural when the architecture is already multi-process with defined communication.
-
----
-
-## 21. Multi-Node SGLang
-
-For models too large for one node or for scale-out, SGLang runs multi-node, with the same interconnect-tier discipline as vLLM (File 05 §8, §11): TP within NVLink nodes, larger parallelism (PP/EP) across nodes over InfiniBand. The executor processes span GPUs across nodes, with NCCL/RCCL handling the TP/EP collectives over the fabric. The Scheduler coordinates centrally and dispatches to all executors. For MoE at scale (DeepSeek-V3-class), SGLang combines DP attention (§11), EP across nodes, and the communication-overlap techniques (File 05 §21), tracking the reference EP128 deployment. The ZMQ + shared-memory communication is intra-node (between the local processes); cross-node is the NCCL collectives among executors and any cross-node coordination. Multi-node SGLang requires the same fabric configuration care as vLLM (NCCL over IB, GPUDirect RDMA, File 05 §15, §26) — misconfiguration silently degrades the collectives.
-
----
-
-## 22. SGLang vs vLLM V1 Architecture
-
-SGLang's architecture and vLLM's V1 engine (File 04 §14, File 07 §9) converged on strikingly similar designs — a case of independent teams reaching the same conclusions from the same constraints:
-
-| Aspect | SGLang | vLLM V1 |
+| Process | Count | Work |
 |---|---|---|
-| Process model | TokenizerManager / Scheduler / Executors (separate processes) | API server / EngineCore / Detokenizer (separate processes) |
-| Inter-process comm | ZeroMQ (control) + shared memory (batch) | efficient IPC + shared memory |
-| Scheduling overlap | overlap scheduler (plan t+1 during t) | async scheduling (plan t+1 during t) |
-| Tokenization | separate process (TokenizerManager) | separate from engine core |
-| Detokenization | separate (incremental) | separate Detokenizer process |
-| Attention | FlashInfer default (Triton fallback) | FlashInfer/FlashAttention default |
-| CUDA graphs | decode-path ladder + TP collectives | decode-path ladder + TP collectives |
-| Prefix cache | RadixAttention (token-granular tree) | APC (block-granular hash) |
-| Frontend | program-aware DSL | request-level (OpenAI API) |
+| Main, with HTTP server and `TokenizerManager` | 1 (`--tokenizer-worker-num` for more) | Parse, apply chat template, tokenize, load media, stream results |
+| `Scheduler` | One per GPU | Scheduling, cache, *and* the model |
+| `DetokenizerManager` | 1 (`--detokenizer-worker-num`) | Incremental detokenization, stop strings |
+| Dispatcher | 1 with data parallelism | Distribute requests over DP ranks |
 
-The convergence (separate processes, shared-memory batch transfer, scheduling/execution overlap, FlashInfer attention, CUDA-graph decode) reflects that both faced the same problem — keep CPU work off the GPU critical path, minimize per-step overhead — and found the same answers. The remaining differences are SGLang's RadixAttention (token-granular tree vs vLLM's block-hash, File 08 §8) and SGLang's program-aware frontend (no vLLM equivalent). Architecturally, the two engines are now close cousins; their distinctive value lies in the prefix-caching policy and the frontend, not in the process/execution architecture, which has converged. This convergence is healthy — it means the systems-architecture lessons (process separation, overlap, shared memory, FlashInfer, CUDA graphs) are settled best practices, and the engines compete on the higher-level policy and programming-model choices (File 17).
+A server with `--tp-size 8` runs ten processes: one main, eight schedulers, one detokenizer.
 
----
+**The scheduler and the model share a process.** This is the main structural difference from vLLM, where an engine core process sends commands to worker processes (File 03 §2). In SGLang, *every* GPU has a full scheduler with its own radix tree, queues, and memory pool. All ranks receive the same requests and make the same decisions, so nothing has to be sent to them except the requests themselves.
 
-## 23. Memory Pool Internals
-
-SGLang's two-level memory indirection (File 08 §9) is worth examining in execution detail, because it's how token-granularity sharing is realized efficiently.
-
-- **`ReqToTokenPool`:** a 2D structure mapping `(request_index, token_position) → token_kv_index`. Each active request occupies a row; the row records, for each of its token positions, the index into the KV pool where that token's K/V lives. This is the request's token-granular "block table" (File 03 §3). For a shared prefix (RadixAttention), multiple requests' rows point to the *same* KV indices for the shared positions — that's how the physical KV is shared.
-- **`TokenToKVPool`:** maps `token_kv_index → physical KV memory` (the actual K/V tensors in HBM). This is the physical pool, allocated once at startup (sized by `--mem-fraction-static`). A free list manages available KV indices (O(1) allocate/free).
-
-The indirection (`request → token indices → physical KV`) decouples the logical token sequence from physical layout, enabling: (a) token-granular sharing (shared prefix tokens map to shared KV indices), (b) flexible reuse (freed KV indices return to the pool for any request), and (c) the radix tree's references (tree nodes hold KV index ranges). When RadixAttention matches a prefix, it sets the new request's `ReqToTokenPool` row to point at the cached KV indices for the matched positions (incrementing ref counts) and allocates fresh indices only for the suffix. This is the concrete mechanism behind §8's automatic reuse. The pool sizes and the indirection overhead (a token-index per token) are the cost of token granularity, kept manageable by the radix tree's structural compression (File 08 §9.4).
-
-### 23.1 The Req object
-
-Each request is a `Req` object tracking: the request ID, the prompt and generated token IDs, the `ReqToTokenPool` row (its token→KV mapping), the current position in the radix tree, the sampling parameters, the grammar matcher (if constrained, File 08 §11.4), the speculative-decoding state (if applicable), and the request state (`Waiting`/`Running`/`Finished`). The scheduler's `running_batch` is a collection of `Req`s; each step updates them (append token, check stop, extend tree path, update KV mapping). The `Req` is the unit of request state, analogous to vLLM's `Sequence`/`SequenceGroup` (File 04 §4.2). Its lifecycle — admitted from waiting, run through prefill then decode, finished and freed — drives the memory pool and radix tree mutations.
-
----
-
-## 24. torch.compile Integration
-
-SGLang supports `torch.compile` (`--enable-torch-compile`) as an additional optimization, particularly with the `reduce-overhead` mode (which itself uses CUDA graphs). torch.compile traces the model's forward pass and applies graph-level optimizations — operator fusion, layout optimization, and dead-code elimination — generating optimized kernels. It's most beneficial for **small models** (<7B) where the Python/framework overhead is a larger fraction of step time and where the fusion of many small operations yields a relatively bigger win. For large models, the hand-tuned kernels (FlashInfer attention, the custom fused kernels §13) already capture most of the benefit, and torch.compile's additional gain is smaller. torch.compile requires a warmup compilation step (adding startup time, File 07 §19) and can interact with CUDA graphs (both want static shapes). It's an opt-in optimization, complementary to the always-on CUDA-graph decode (§8); SGLang's default path (FlashInfer + custom kernels + CUDA graphs) is already well-optimized, with torch.compile an extra lever mainly for small-model deployments.
-
----
-
-## 25. Speculative Decoding Architecture (EAGLE)
-
-SGLang supports speculative decoding (File 12), notably **EAGLE** (feature-level drafting, File 02 §9.3, File 12). The architecture:
-
-- **Draft and target in the executor:** the draft (EAGLE head/model) and target model both run in the executor process. The draft proposes tokens (EAGLE uses the target's hidden states as input, achieving high acceptance), and the target verifies them in one forward pass.
-- **`SpecInfo` per request:** the speculative state (proposed tokens, the draft tree for tree-speculation) is tracked per `Req` (§23.1).
-- **Tree attention:** for tree-structured speculation (proposing a tree of candidates verified together, File 02 §9.3), SGLang uses a tree-attention kernel (a FlashInfer extension) that verifies the whole candidate tree in one pass with the appropriate attention mask.
-- **Stream overlap:** the draft and target executions overlap on CUDA streams (§12.2) where the dependency structure allows, hiding some draft cost behind target compute.
-- **RadixAttention compatibility:** speculative requests reuse cached prefixes like any other (File 08 §27); only accepted tokens' KV becomes part of the permanent cached path.
-
-EAGLE-2's dynamic draft-tree construction (File 12) adapts the speculation tree based on per-node acceptance probability, raising the effective speedup. SGLang's early and aggressive EAGLE support reflects its tendency to ship cutting-edge algorithms quickly (File 08 §39). The architecture integration — speculative state in the `Req`, tree attention in the backend, stream overlap in the executor — shows how a major feature threads through the runtime's components.
-
----
-
-## 26. Quantization in SGLang
-
-SGLang supports the same quantization landscape as vLLM (File 06 §3, File 02 §11): FP8 (the preferred low-precision path on H100, with FP8 KV cache), GPTQ/AWQ W4A16, INT8 W8A8, and others, with matching kernels (Marlin, FP8 GEMMs). The quantized linear layers and matmul kernels (§13) handle the dequantization, and the quantization composes with TP (consistent scale sharding, File 05 §19) and with the attention backend (FP8 KV in FlashInfer). For MoE models, quantized expert weights (FP8) are supported in the fused MoE kernels. DeepSeek-V3-class serving uses FP8 throughout (File 05 §29.2), which SGLang supports as part of its MoE/MLA focus. The quantization story is largely shared between the engines — the same methods, the same kernels (often the same FlashInfer/Marlin implementations), driven by the same memory and compute bottlenecks — so the choice of quantization (File 06 §12) is similar regardless of engine; the engine difference is in prefix caching and the frontend, not quantization.
-
----
-
-## 27. What Makes SGLang Fast: A Synthesis
-
-SGLang's performance comes from stacking several overhead-elimination techniques, each removing a different non-GPU cost from the critical path:
-
-1. **RadixAttention** (File 08): eliminates redundant prefill compute and KV memory for shared prefixes — the biggest win for prefix-heavy workloads (order-of-magnitude prefill reduction).
-2. **Process separation** (§2): tokenization, scheduling, and detokenization run concurrently with GPU execution, sidestepping the GIL (§28).
-3. **Shared-memory batch transfer** (§4): ~10 µs instead of ~500 µs per step for the scheduler→executor handoff.
-4. **The overlap scheduler** (§10): hides the scheduler's CPU latency behind GPU execution (~25% utilization recovery for fast steps).
-5. **CUDA graphs** (§8): eliminates per-kernel launch overhead for decode (~2–3× for small batches).
-6. **FlashInfer attention** (§7): the fastest paged-attention kernels on NVIDIA.
-7. **Custom fused kernels** (§13): RoPE/RMSNorm/SwiGLU/quantized-matmul fusions cut HBM round-trips.
-8. **XGrammar** (File 08 §11): near-free structured output.
-
-Each addresses a specific overhead: redundant compute (RadixAttention), GIL serialization (processes), transfer cost (shared memory), CPU-on-critical-path (overlap scheduler), launch overhead (CUDA graphs), attention efficiency (FlashInfer), HBM traffic (fusion), constraint cost (XGrammar). The compounding of these — none individually dominant, but together substantial — is why SGLang achieves strong performance, particularly on the multi-call, structured, MoE, and long-context workloads it targets. The architecture (this file) provides the substrate (processes, communication, backends, graphs) on which these optimizations run; RadixAttention and the frontend (File 08) provide the algorithmic differentiators.
-
----
-
-## 28. The GIL and Why Processes Matter (Deeper)
-
-Section 2.1 noted the GIL motivation; here is why it's decisive. Python's Global Interpreter Lock serializes Python bytecode execution within a process — only one thread runs Python at a time. For an LLM server, the CPU-bound stages (tokenization, scheduling with radix-tree management, sampling-parameter processing, incremental detokenization, stop-string checking) are substantial Python work. In a single-process, multi-threaded design, these would serialize against each other *and* against the thread that launches GPU kernels — so while one thread tokenizes, no other thread can schedule, and the GPU-launching thread can't run, idling the GPU.
-
-By splitting into separate *processes* (each with its own GIL), SGLang lets these stages run truly in parallel: the TokenizerManager tokenizes/detokenizes, the Scheduler schedules, and the executors launch GPU work — all simultaneously on different CPU cores, each holding its own GIL. This is the fundamental reason the architecture is multi-process rather than multi-threaded. The cost is inter-process communication (solved with ZMQ + shared memory, §§3–4) and the complexity of coordinating processes. But the payoff — genuine CPU parallelism that keeps the GPU fed — is large, especially as models get faster (smaller, CUDA-graphed) and the CPU work becomes a larger relative fraction. This is also why both SGLang and vLLM V1 (§22) chose multi-process: the GIL makes it the only way to truly overlap the CPU stages with each other and with the GPU. (A future where Python's GIL is removed, or where these stages are reimplemented in native code, could change this calculus — and indeed both engines are moving hot paths toward native code — but for now, processes are the answer.)
-
----
-
-## 29. A Worked Latency Breakdown
-
-Decompose where time goes in an SGLang decode step to see the architecture's effect. Consider a 7B model, decode batch 32, on an H100, with the optimizations active:
-
-- **GPU forward pass:** ~2 ms (memory-bound decode reading 7B weights + KV, File 02 §15.2), executed as a replayed CUDA graph (no launch overhead, §8).
-- **Scheduler CPU work:** ~0.8 ms (match, allocate, build batch) — but **hidden** by the overlap scheduler (§10, §15) behind the GPU's 2 ms, so it adds ~0 to the critical path.
-- **Shared-memory transfer:** ~10 µs (§4) — negligible.
-- **Tokenization/detokenization:** runs in the TokenizerManager process concurrently (§2, §19) — off the critical path.
-- **Net per-step latency:** ~2 ms (the GPU forward pass), with everything else overlapped.
-
-Without the architecture's overlap, the same step would be ~2 ms (GPU) + ~0.8 ms (scheduling) + ~0.5 ms (pickle transfer) + detokenization = ~3.3+ ms, with the GPU idle for ~40% of it. The architecture recovers that ~40%, approaching the ideal where the step latency equals the GPU forward pass alone. This is the concrete payoff of process separation + shared memory + overlap scheduler + CUDA graphs — and it's why these architectural choices, not just the attention kernel, determine real serving performance. For larger models (longer GPU steps), the overlapped overheads are a smaller fraction, but the architecture never hurts and always keeps the GPU as the bottleneck (the desirable state).
-
----
-
-## 30. Observability and Common Pitfalls
-
-### 30.1 Metrics
-
-SGLang exposes metrics (File 11 §SGLang debug) covering: throughput (tokens/sec, requests/sec), latency (TTFT, TPOT, E2E), the **prefix-cache hit rate** (RadixAttention's key metric, File 08 §31), KV pool utilization, the running/waiting queue sizes, and CUDA-graph usage. The `--log-level debug` surfaces per-request RadixAttention hit info and scheduling decisions; `--enable-profiling` integrates torch.profiler.
-
-### 30.2 Common pitfalls
-
-- **Low prefix-cache hit rate on a sharing workload:** KV pool too small (raise the KV share via `--mem-fraction-static`), prefixes scattered across replicas (fix routing, File 08 §35), or token mismatches breaking the match (chat template/formatting differences, File 08 §37).
-- **Eager-mode fallback (slow decode):** batch sizes exceeding `--cuda-graph-max-bs` fall back to eager (§16) — raise the max captured size or check why batches are large.
-- **High per-step overhead on a small model:** ensure the overlap scheduler and CUDA graphs are active; consider `--enable-torch-compile` (§24).
-- **OOM on static allocation:** `--mem-fraction-static` too high for the weights + graphs — lower it (but that shrinks the KV pool, File 11).
-- **Attention-backend issues on AMD:** use the Triton backend (FlashInfer may be NVIDIA-only for some features, §7.2, File 16).
-- **Multi-node slowness:** NCCL not using IB / TP spanning nodes (File 05 §27) — same fabric-config pitfalls as vLLM.
-
-The diagnostic discipline parallels vLLM's (File 04 §32): distinguish latency vs throughput problems, check the relevant metric (hit rate, KV utilization, queue depth, graph usage), and map to the responsible component (RadixAttention sizing, scheduler, CUDA graphs, backend, fabric).
-
----
-
-## 31. The Server and Engine APIs
-
-SGLang exposes its runtime through two surfaces (the analog of vLLM's server + offline `LLM`, File 07):
-
-- **HTTP server (`python -m sglang.launch_server`):** an OpenAI-compatible API server (the TokenizerManager front door, §2) with `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, streaming via SSE, and the guided-decoding parameters (`json_schema`, `regex`, etc.) backed by XGrammar (File 08 §11). This is the production-serving path, drop-in compatible with OpenAI clients.
-- **Engine API (programmatic):** an in-process `Engine` (or `sgl.Runtime`) for offline/embedded use — generate over a list of prompts with the same continuous-batching engine, without the HTTP layer. Used for batch processing, evaluation, and as the backend for the frontend DSL (File 08 §12). The frontend programs execute against this runtime.
-- **The frontend DSL** (File 08 §12) layers on top: `@sgl.function` programs run on the runtime via the interpreter, getting structural batching and RadixAttention reuse. This is SGLang's distinctive surface, atop the same engine the HTTP server uses.
-
-The architecture this file describes (processes, communication, backends) underlies all three surfaces — the HTTP server, the programmatic Engine, and the frontend runtime all drive the same Scheduler + Executor core. This is why SGLang is both a strong general-purpose OpenAI-API server (the HTTP path, benefiting from RadixAttention/XGrammar automatically) *and* a structured-program runtime (the frontend path) — the underlying engine serves both.
-
----
-
-## 32. Configuration and Tuning Reference
-
-Key SGLang runtime flags (full methodology File 11):
-
-- **`--mem-fraction-static`** (~0.88): fraction of GPU memory for static allocation (weights + CUDA graphs); the rest is the KV pool / radix cache. Lower → more KV cache (higher prefix-cache hit rate, more concurrency); raise if OOMing on static allocation.
-- **`--max-running-requests`:** concurrency cap (like vLLM's `max_num_seqs`); set below the memory limit to avoid thrash (File 04 §27).
-- **`--chunked-prefill-size`:** chunked-prefill token budget (File 04 §7); smaller → better decode-latency interleaving, lower prefill throughput.
-- **`--attention-backend`** (`flashinfer` | `triton` | `torch`): the attention backend (§7); flashinfer for production NVIDIA, triton for AMD/fallback.
-- **`--cuda-graph-max-bs`:** max decode batch size captured as a CUDA graph (§8, §16); higher → more graph coverage (fewer eager fallbacks) but more graph memory.
-- **`--enable-torch-compile`:** extra fusion via torch.compile (§24); mainly helps small models.
-- **`--enable-dp-attention`:** data-parallel attention for MoE / long context (§11).
-- **`--tp-size`, `--dp-size`:** tensor and data parallelism (File 05).
-- **`--enable-p2p-check`, NCCL env:** multi-node fabric configuration (File 05 §15).
-
-The tuning principle mirrors vLLM (File 11): size the KV pool (`--mem-fraction-static`) to hold the hot-prefix working set plus active KV, cap concurrency below the memory limit, enable chunked prefill for mixed-traffic latency, ensure FlashInfer + CUDA graphs are active, and configure the parallelism per the topology rules (File 05). Monitor the prefix-cache hit rate and KV utilization as the primary signals.
-
----
-
-## 33. The sgl-kernel Library
-
-SGLang's custom kernels are increasingly organized in a dedicated **`sgl-kernel`** package — compiled CUDA/Triton extensions for the operations where fusion or specialization matters (§13): fused RoPE, RMSNorm, SwiGLU activation, quantized GEMMs (Marlin/AWQ/FP8), sampling, grammar-mask application, and MoE grouped GEMM. Packaging these separately (rather than inline) eases maintenance, allows sharing across SGLang components, and reflects the maturation of the kernel layer into a reusable library — paralleling vLLM's `csrc`/kernel organization (File 06). Some kernels are shared or co-developed with the broader ecosystem (FlashInfer, the vLLM kernels), since the same fusions address the same bandwidth bottlenecks in both engines (File 10). The kernel layer is the foundation of per-GPU efficiency beneath the runtime architecture; File 10 covers these kernels (FlashAttention/FlashInfer, the fused norm/activation/RoPE kernels, quantized matmuls, sampling) in depth, including their CUDA-level implementation and the hardware features they exploit.
-
----
-
-## 34. Scheduler Policies in SGLang
-
-SGLang's scheduler supports policies analogous to vLLM's (File 04 §8), with RadixAttention adding cache-aware options:
-
-- **FCFS** (default): arrival order, fair, starvation-free.
-- **Cache-aware (longest-prefix)** ordering: prioritize requests with large prefix-cache hits (cheap to run, File 08 §24), raising throughput on sharing workloads — tempered to avoid starving cache-cold requests (File 08 §24's risk).
-- **Chunked prefill** for stall-free mixed-traffic latency (File 04 §7).
-- **Token budget + concurrency caps** for admission control (§9.2).
-
-The cache-aware policy is the SGLang-specific addition, enabled by RadixAttention's explicit prefix-hit-length computation — the scheduler knows each request's compute cost (proportional to its non-cached suffix) and can order accordingly. As with vLLM, policy shapes latency within capacity but cannot create capacity (File 04 §18); admission control and horizontal scaling (with prefix-cache-aware routing, File 08 §35) handle overload. The scheduler is where SGLang's continuous batching, RadixAttention, chunked prefill, and cache-aware ordering come together — the policy brain (File 08 §10) atop the runtime substrate this file describes.
-
----
-
-## 35. How the Architecture Enables Disaggregation
-
-The multi-process design (§2) naturally extends to **prefill–decode disaggregation** (File 04 §10, File 15). Because the runtime is already decomposed into communicating processes with defined interfaces (ZMQ control, shared-memory/transferable batch data), separating prefill and decode onto different process groups (or different machines) is an extension of the existing communication model rather than a redesign. A prefill instance computes the prompt KV (maintaining its radix tree for prefix caching, File 08 §14.3); the KV is transferred to a decode instance (File 03 §21, over NVLink/RDMA); the decode instance continues generation. The Scheduler's role splits between a prefill scheduler and a decode scheduler, coordinated by routing. SGLang has invested in disaggregation support, and the process-oriented architecture makes it tractable — the boundaries the architecture already draws (tokenize/schedule/execute) generalize to the prefill/decode boundary. This is a concrete benefit of the clean process separation: it's not just for overlapping CPU and GPU within one instance, but a structure that scales to disaggregated, heterogeneous deployments (File 05 §36, File 15). The same is true of vLLM V1's process architecture (§22) — both engines' move to processes eased their paths to disaggregation.
-
----
-
-## 36. The Broader Convergence and What Remains Distinctive
-
-Stepping back across Files 03–09, the two engines have converged on a shared systems architecture: paged/token-granular KV cache, continuous batching with chunked prefill, multi-process designs that overlap CPU work with GPU execution, shared-memory batch transfer, FlashInfer attention, CUDA-graph decode, the same fused kernels, and the same quantization methods. These are now settled best practices — the systems-level "how to build an LLM serving engine" is largely agreed.
-
-What remains distinctive is *higher up*: SGLang's **RadixAttention** (token-granular tree prefix reuse, File 08) vs vLLM's APC (block-hash); SGLang's **program-aware frontend** (the DSL, structural batching) with no vLLM equivalent; and SGLang's emphasis on **structured output** (XGrammar) and **MoE/long-context** frontiers (DP attention, EP). vLLM's distinctive strengths are its **breadth** (the widest model and quantization support), its **ecosystem** (LF AI governance, the largest contributor base, the production stack/router), and its broad production hardening. So the engines compete not on systems architecture (converged) but on prefix-caching policy, programming model, and ecosystem — a healthy state where each pushes the other (vLLM adopting XGrammar; both adopting process separation and FlashInfer) and the field advances (File 17, File 20 §competitive dynamics).
-
----
-
-## 37. Key Takeaways
-
-1. **The organizing principle is keeping non-GPU work off the GPU's critical path** — achieved via multi-process architecture (sidestepping the GIL, §28), efficient communication (ZMQ + shared memory, §§3–4), and the overlap scheduler (§10).
-2. **Three pipelined stages** — TokenizerManager (tokenize/detokenize), Scheduler (RadixAttention + continuous batching), Executors (GPU forward pass) — run concurrently in separate processes, keeping the GPU the bottleneck (the desirable state, §29).
-3. **Shared-memory batch transfer** (§4) drops the per-step scheduler→executor handoff from ~500 µs to ~10 µs — essential at hundreds of steps/second.
-4. **The attention backend** (FlashInfer default, Triton fallback, §7) provides the paged, varlen, GQA-optimized attention kernels, with a plan/run split (§18) that integrates with CUDA graphs.
-5. **CUDA graphs** (§8) eliminate decode launch overhead (2–3× small-batch) by capturing a batch-size ladder (including TP collectives), padding to captured sizes at runtime.
-6. **The overlap scheduler** (§10) hides scheduler CPU latency behind GPU execution, recovering ~25%+ utilization for fast steps.
-7. **DP attention** (§11), **EAGLE speculative decoding** (§25), and **torch.compile** (§24) are specialized optimizations for MoE/long-context, decode-amortization, and small models respectively.
-8. **The architecture converged with vLLM V1** (§22) — both reached multi-process, shared-memory, overlap-scheduled, FlashInfer, CUDA-graph designs — leaving RadixAttention and the frontend (File 08) as SGLang's true differentiators.
-
-The runtime architecture is the substrate that makes RadixAttention and the frontend (File 08) run fast: without process separation, shared memory, the overlap scheduler, FlashInfer, and CUDA graphs, the algorithmic advantages would be bottlenecked by CPU overhead and kernel-launch costs. Together, File 08 (the algorithms) and File 09 (the architecture) constitute SGLang, the counterpart to vLLM (Files 03–07) in the open-source serving landscape.
-
----
-
-## 38. Appendix: Source Pointers
-
-- **Paper:** Zheng et al., arXiv 2312.07104 (SGLang, RadixAttention, frontend). XGrammar: arXiv 2411.15100. FlashInfer: arXiv 2501.01005.
-- **Codebase:** `sglang/srt/managers/` (TokenizerManager, Scheduler, the process orchestration); `sglang/srt/mem_cache/` (radix tree, ReqToTokenPool, TokenToKVPool); `sglang/srt/model_executor/` (ModelRunner, CUDA graph runner); `sglang/srt/layers/attention/` (FlashInfer/Triton backends); `sgl-kernel/` (custom kernels); `sglang/lang/` (the frontend DSL and interpreter).
-- **To trace execution:** HTTP → TokenizerManager (tokenize) → ZMQ → Scheduler (RadixAttention match, continuous batching, overlap-scheduled) → shared memory → Executors (FlashInfer attention, CUDA-graph decode, TP collectives) → sample → ZMQ → TokenizerManager (incremental detokenize, SSE stream). Each arrow is a section above; the pipeline keeps the GPU saturated while CPU work overlaps.
-
-*Next: File 10 — the attention and compute kernels (FlashAttention, FlashInfer, Triton, fused kernels, quantized matmuls) and hardware backends that make each GPU fast, beneath both engines' architectures.*
-
----
-
-## 39. Multimodal Handling in the Architecture
-
-Vision-language models (File 06 §9, File 14) thread through SGLang's architecture with image processing in the TokenizerManager and feature caching via RadixAttention.
-
-- **Image preprocessing in TokenizerManager:** when a request includes an image (via `sgl.image()` in the DSL, File 08 §12, or the multimodal API), the TokenizerManager process handles image loading, resizing, and normalization — CPU work overlapped with GPU execution like text tokenization (§2). The image-feature extraction (the ViT/CLIP/SigLIP encoder) runs on the GPU (in the executor) or is batched with text processing.
-- **Image prefix caching via RadixAttention:** the image's KV (the LLM's KV for the image-feature tokens) is fixed for a given image, so RadixAttention caches it — keyed including the image (a hash, so different images don't cross-contaminate, File 08 §22). Multi-turn visual QA on the same image reuses the image KV across questions (File 08 §15) — a large saving for image-grounded multi-turn workloads. This is a natural fit: the same prefix-caching mechanism that helps text multi-call workloads helps image-grounded ones identically.
-- **CUDA stream overlap:** the image encoding can overlap with the previous step's decode on a separate CUDA stream (§12), hiding the encoder cost. The architecture's stream and process overlap apply to multimodal exactly as to text.
-
-So multimodal serving reuses the architecture's machinery — TokenizerManager for preprocessing, RadixAttention for feature caching, streams for overlap — with the visual encoder as an added GPU stage. SGLang's strength here (File 08 §15) is that the image prefix caching comes "for free" from RadixAttention, making repeated-image workloads (visual search, document QA, iterative editing) efficient.
-
----
-
-## 40. Process Overhead vs Monolith, Quantified
-
-To justify the multi-process complexity (§§2, 28), compare against a hypothetical single-process design on a fast workload (small model, decode batch 32, step ~2 ms GPU).
-
-**Monolithic single-process (GIL-serialized):** within one process, the GIL serializes tokenization, scheduling, sampling-param processing, and GPU-launch. Suppose these CPU stages total ~1.5 ms per step (scheduling + detok + misc), serialized with the 2 ms GPU. Even with threads, the GIL prevents overlap → ~3.5 ms/step, GPU ~57% utilized.
-
-**Multi-process (SGLang):** the ~1.5 ms of CPU work splits across the TokenizerManager and Scheduler processes (each its own GIL, true parallelism) and overlaps with the 2 ms GPU step (overlap scheduler) → ~2 ms/step, GPU ~100% utilized. The IPC overhead (shared memory ~10 µs, ZMQ control messages ~tens of µs) is negligible against the 2 ms step.
-
-Result: the multi-process design delivers ~`3.5/2 = 1.75×` the throughput of the GIL-bound monolith on this fast workload. The gain shrinks for large models (where the 2 ms becomes 20+ ms and the 1.5 ms CPU is a small fraction), but never reverses — the IPC overhead is tiny. This quantifies why the complexity is worth it: for the fast-step regime (small models, CUDA-graphed decode, MoE with cheap attention) that's increasingly common, the GIL would otherwise cap utilization well below 100%, and only true CPU parallelism (processes) plus overlap recovers it. It's the architectural foundation of SGLang's (and vLLM V1's) efficiency on these workloads.
-
----
-
-## 41. Inference-Engineer FAQ
-
-**Q: Why is SGLang multi-process when that adds complexity?** The GIL (§28): Python serializes threads, so the only way to run tokenization, scheduling, and GPU-launch truly in parallel (and overlap them with the GPU) is separate processes. The ~1.75× utilization win on fast workloads (§40) justifies the IPC complexity.
-
-**Q: My decode is slow and `nvidia-smi` shows the GPU not fully busy.** Check whether CUDA graphs are active (eager fallback for too-large batches, §16) and whether the overlap scheduler is engaged (§10). On a small model, also try `--enable-torch-compile` (§24). If utilization gaps remain, the CPU stages may not be overlapping — verify the multi-process setup is healthy.
-
-**Q: How do I maximize prefix-cache hit rate?** Give RadixAttention enough KV memory (lower `--mem-fraction-static` to enlarge the KV pool, §32), route shared-prefix requests to the same replica (File 08 §35), and ensure consistent prompt formatting so tokens match (File 08 §37). Monitor the hit-rate metric (§30).
-
-**Q: FlashInfer vs Triton backend?** FlashInfer for production NVIDIA (fastest, §7.1); Triton for AMD ROCm or as a fallback (§7.2). The backend must match the KV page size (File 03 §13).
-
-**Q: Does the architecture differ much from vLLM?** Not anymore (§22, §36) — both converged on multi-process, shared-memory, overlap-scheduled, FlashInfer, CUDA-graph designs. The real differences are RadixAttention (vs APC) and the frontend DSL (File 08), not the runtime architecture.
-
-**Q: Can I use SGLang as a plain OpenAI server without the DSL?** Yes (§31, File 08 §37) — the HTTP server is OpenAI-compatible, and RadixAttention + XGrammar benefit ordinary API traffic automatically. The DSL adds structural batching and fork/join but isn't required.
-
-These reduce to the file's thesis: the architecture exists to keep the GPU the only thing on the critical path, and the operational questions are mostly about ensuring that overlap (processes, shared memory, overlap scheduler, CUDA graphs) is actually working and that RadixAttention has the memory and routing to be effective.
-
----
-
-## 42. Closing
-
-SGLang's runtime architecture is a careful exercise in overhead elimination: a multi-process design that sidesteps the GIL to run tokenization, scheduling, and GPU execution in genuine parallel; ZeroMQ for low-overhead control and shared memory for zero-copy bulk transfer; the overlap scheduler to hide CPU latency behind GPU compute; FlashInfer for fast paged attention; CUDA graphs to eliminate decode launch overhead; and a suite of fused custom kernels. The compounding of these keeps the GPU — the expensive resource — as the sole bottleneck, the ideal state for an inference engine. The architecture is the substrate on which SGLang's algorithmic differentiators (RadixAttention, the program-aware frontend, XGrammar — File 08) run efficiently, and it has converged with vLLM V1 to a shared set of systems best practices. Together, Files 08 and 09 complete the SGLang half of the database, mirroring the vLLM half (Files 03–07). The remaining files cover the cross-cutting layers both engines share or specialize: the kernels and hardware (File 10) beneath both architectures, performance tuning (File 11), and the specialized techniques and operational concerns (Files 12–20) that complete the picture of LLM inference engineering. The lesson carried forward from this file: in a memory-bandwidth-bound, fast-stepping workload, the *architecture* around the GPU — how CPU work is parallelized and overlapped — is as decisive for real-world performance as the kernels on the GPU, and getting it right means relentlessly removing everything but matrix math from the critical path.
-
----
-
-## 43. The Zero-Overhead Batch Scheduler in Detail
-
-SGLang's architecture is sometimes described as pursuing a "zero-overhead batch scheduler" — the goal that scheduling adds essentially nothing to the per-step latency. Achieving this required combining several of the techniques above into a coherent whole, and the design iterations are instructive.
-
-Early serving engines (including early SGLang and vLLM V0) ran scheduling synchronously in the main process: finish GPU step, read results, schedule next step, launch — with the GPU idle during the CPU scheduling. As GPU steps got faster (CUDA graphs, FlashInfer, smaller models), this synchronous scheduling overhead became a dominant fraction (the §40 analysis). The zero-overhead scheduler attacks this on multiple fronts simultaneously:
-
-1. **Move scheduling to its own process** (§2) so it doesn't contend with tokenization/detokenization for the GIL.
-2. **Overlap the scheduling of step t+1 with the GPU execution of step t** (§10), so by the time the GPU finishes, the next batch is ready to launch immediately.
-3. **Transfer the batch via shared memory** (§4), so the handoff to the executor is ~10 µs, not ~500 µs.
-4. **Bake the per-batch-shape planning into CUDA graphs** (§§8, 18), so the executor's per-step preparation is minimal for the common decode shapes.
-
-The combined effect approaches the ideal: the per-step latency converges to the GPU forward-pass time, with scheduling, transfer, and launch overheads all hidden or eliminated. This is why "zero-overhead scheduler" is an apt description of the goal — not that scheduling takes zero CPU time (it doesn't), but that it adds zero to the *critical-path* latency because it's fully overlapped and its handoff is near-instant. Reaching this required the architecture's full stack; no single technique suffices (process separation alone still has synchronous handoff; overlap alone still has the GIL if single-process; shared memory alone still idles the GPU during scheduling). It's the integration that delivers the result — a recurring theme in systems engineering, where the win comes from composing several techniques that each remove a different bottleneck, none sufficient alone.
-
-### 43.1 Why this matters more over time
-
-This architecture investment matters increasingly because the trend is toward *faster steps*: smaller efficient models, FP8/quantization shrinking compute time, CUDA graphs and FlashInfer cutting per-step GPU cost, and MoE models with cheap attention. As the GPU step shrinks, any fixed CPU overhead becomes a larger fraction — so the value of hiding it grows. An engine that was "fast enough" with synchronous scheduling on a slow 70B BF16 step becomes badly bottlenecked on a fast 7B FP8 CUDA-graphed step unless the scheduling overhead is eliminated. This is why both SGLang and vLLM invested heavily in the zero-overhead/async scheduler architecture (§22) — it's not premature optimization but a response to the steady acceleration of the GPU step, which keeps raising the bar for how little overhead the surrounding software can afford. The architecture future-proofs the engine against ever-faster steps, ensuring the GPU stays the bottleneck rather than the Python scheduler becoming it.
-
----
-
-## 44. Reflection: Architecture as the Hidden Determinant
-
-A theme worth making explicit, closing the SGLang half of the database: much attention (in blogs, papers, and intuition) goes to the *algorithms* — PagedAttention, RadixAttention, FlashAttention, speculative decoding. These are real and important. But the *architecture* — the unglamorous plumbing of processes, communication, overlap, and graph capture — is an equally decisive determinant of real-world performance, and it's often the difference between a benchmark number and a production reality. A serving engine with the best attention kernel but a synchronous, GIL-bound, pickle-transferring scheduler will be bottlenecked on CPU overhead and underperform a engine with a merely-good kernel but a zero-overhead architecture. SGLang's (and vLLM V1's) performance rests as much on the architecture this file describes as on the RadixAttention/PagedAttention algorithms — the two are complementary, and neither suffices alone. For an inference engineer, this means that diagnosing and optimizing a deployment requires understanding *both* layers: the algorithmic (is prefix caching working? is the attention kernel efficient?) and the architectural (is the GPU idling between steps? is scheduling overlapped? are CUDA graphs active?). The architecture is the hidden half — less discussed, equally important — and this file's purpose has been to make it visible, so that "the GPU is the bottleneck" can be verified and ensured rather than assumed. With both engines' internals now fully mapped (Files 03–09), the database turns to the kernels (File 10) that run beneath both, and then to the performance methodology (File 11) that ties the algorithmic and architectural layers into a tuning discipline.
-
----
-
-## 45. Appendix: Component Responsibility Summary
-
-A consolidated map of which component owns what, for quick reference:
-
-| Component | Process | Owns / Responsible for |
+| | SGLang: replicated schedulers | vLLM: central engine core |
 |---|---|---|
-| TokenizerManager | main (asyncio) | HTTP, chat templates, tokenization, incremental detokenization, image preprocessing, SSE streaming |
-| Scheduler | dedicated | RadixAttention (radix tree, match/insert/evict), KV pools (ReqToToken/TokenToKV), continuous batching, chunked prefill, cache-aware scheduling, token budget, Req lifecycle |
-| Model Executor(s) | one per GPU/TP rank | model forward pass, attention backend (FlashInfer/Triton), CUDA graphs, TP/EP collectives (NCCL), sampling, CUDA streams |
-| sgl-kernel | (library) | fused RoPE/RMSNorm/SwiGLU, quantized GEMMs, sampling, grammar masks, MoE grouped GEMM |
-| Frontend interpreter | (in runtime) | `@sgl.function` execution, structural batching, fork/join, gen/select |
+| Communication per step | New requests only | A plan for every step |
+| Distance from decision to GPU | A function call | An inter-process message |
+| Requirement | Strict determinism on all ranks | None |
+| CPU work | Repeated on each rank | Done once |
 
-Communication: TokenizerManager ↔ Scheduler via ZMQ (control); Scheduler ↔ Executors via shared memory (batch) + ZMQ (notify); Executors ↔ Executors via NCCL/RCCL (collectives). This table, with §38's source pointers, is the navigational map for the SGLang codebase.
+The repeated work costs little: a CPU core per GPU is available anyway. The determinism requirement is real, and File 08 §21 shows what happens when it is violated.
 
-The clean ownership boundaries are not incidental — they are what make the architecture both performant (each component optimized for its role, overlapped with the others) and maintainable (a change to detokenization doesn't touch the scheduler; a new attention backend slots behind the backend interface; a C++ rewrite of any one component is possible because the boundaries are explicit ZMQ/shared-memory interfaces). This modularity is itself an architectural asset: it allowed SGLang to evolve rapidly (shipping RadixAttention, XGrammar, DP attention, EAGLE in quick succession, File 08 §39) because each could be developed within a well-bounded component. Good architecture is not only fast but *evolvable*, and SGLang's component decomposition has served both ends.
+---
 
-## 46. Final Word
+## 3. Messages
 
-SGLang demonstrates that a serving engine is two things at once: a set of *algorithms* (RadixAttention, XGrammar, the frontend — File 08) and an *architecture* that runs them efficiently (this file). Its design — multi-process to beat the GIL, shared memory and ZMQ to communicate cheaply, the overlap scheduler to hide CPU latency, FlashInfer and CUDA graphs to make the GPU step fast, fused kernels to cut HBM traffic — is a textbook example of composing overhead-elimination techniques toward the goal of keeping the GPU the sole bottleneck. That it converged with vLLM V1 on this architecture (§22, §36) confirms these are the right answers to the shared problem. What distinguishes SGLang remains its algorithmic layer (token-granular tree prefix reuse, the program-aware frontend, near-free structured output) and its focus on the multi-call, structured, MoE, and long-context frontiers. For the inference engineer, the durable lessons are: parallelize and overlap the CPU work (or the GPU starves), make the per-step handoff near-instant (or it dominates fast steps), capture decode as CUDA graphs (or launch overhead dominates), and use the best paged-attention kernel available (FlashInfer) — and then layer the algorithmic optimizations (prefix reuse, constrained decoding) on top. With SGLang fully mapped, File 10 descends to the kernels — the matrix math and memory movement on the GPU itself — that both engines' architectures exist to keep fed and fast.
+Processes communicate over **ZeroMQ** sockets of the push-pull kind, on Unix domain sockets inside a machine and TCP between machines. Messages are typed structures, defined in `srt/managers/io_struct.py`: tokenized requests, batches of token IDs, batches of strings, and control messages such as "flush the cache", "load this adapter", or "update weights".
 
-A final framing to carry forward: an LLM serving engine can be understood as three nested layers — the *algorithms* (what work to do and what to reuse: PagedAttention/RadixAttention, scheduling, speculative decoding), the *architecture* (how to orchestrate the work across processes and the GPU without overhead: this file), and the *kernels* (how to execute each operation at the hardware roofline: File 10). A deployment is only as fast as its weakest layer: the best kernels are wasted if the architecture idles the GPU between steps; the best architecture is wasted if the kernels are inefficient; and both are wasted if the algorithms recompute what they could reuse. SGLang and vLLM each optimize all three, and an inference engineer must reason across all three to diagnose and tune real systems. Files 03–09 have covered the algorithms and architecture of both engines; File 10 completes the stack with the kernels, after which File 11 unifies all three layers into a performance-tuning methodology. Holding this three-layer model — algorithms, architecture, kernels — is the organizing framework for everything that follows, and the lens through which any inference deployment, on any engine, can be understood and optimized. When a system underperforms, the question is always: which layer is the bottleneck — are we recomputing what we could reuse (algorithms), idling the GPU between steps (architecture), or running kernels below the roofline (kernels)? The answer points to the fix, and the three-layer model ensures the question is asked completely rather than fixating on whichever layer is most familiar. That completeness — checking algorithms, architecture, and kernels in turn — is the methodical habit that distinguishes systematic performance work from guesswork.
+The path of one request:
 
+```
+TokenizedGenerateReqInput   main → scheduler rank 0
+BatchTokenIDOutput          scheduler rank 0 → detokenizer      (every step, all requests)
+BatchStrOutput              detokenizer → main
+```
 
+**Batching the messages matters.** A step with 1,000 running requests creates 1,000 new tokens. They travel as *one* message with arrays and not as 1,000 messages. `--stream-interval k` sends results only every `k` tokens per request, which reduces the work of the detokenizer and the HTTP layer by the same factor. With `k = 1` (the default) every token is streamed at once. For batch jobs, 8 or more is sensible.
 
+**From rank 0 to the others.** Only rank 0 of a TP group reads the socket. It broadcasts new requests to the other ranks at the start of each loop iteration. With large media inputs, the pixel tensors go through shared memory, so that they are not serialized several times.
 
+**Earlier descriptions of SGLang**, including an older edition of this file, claimed that batches travel from a scheduler process to separate model executor processes through shared memory. This has never been the structure of the runtime. The batch is handed over by a Python call in the same process.
 
+---
 
+## 4. The Front: HTTP, Rust, and gRPC
 
+`sglang serve` (or `python -m sglang.launch_server`) starts the server. It offers its own API at `/generate`, OpenAI's Chat Completions, Completions, Responses, and Embeddings, Anthropic's Messages, and more. The default port is 30000, and the default host is 127.0.0.1, so a server is not reachable from outside until you decide otherwise.
+
+At high request rates the Python front becomes the bottleneck. A chat request costs 1 to 5 ms of CPU time for parsing, templating, tokenizing, and streaming. At 500 requests per second, that exceeds one core. There are three remedies:
+
+- **More tokenizer workers** (`--tokenizer-worker-num 8`): several processes share the port. Each remembers its requests, and results are routed back to the right one.
+- **The Rust server** (`SGLANG_RUST_SERVER=1`): the front written in Rust, without the global interpreter lock, embedded in the scheduler process. It exchanges typed messages with the Python scheduler through a ring buffer. It also offers native gRPC (`--grpc-port`).
+- **Tokenize elsewhere.** With `--skip-tokenizer-init`, the server accepts token IDs and returns token IDs. RL systems and some gateways use this.
+
+Without any server, `sglang.Engine` provides the same runtime as a Python object for offline use.
+
+---
+
+## 5. The Scheduler Loop
+
+### 5.1 The plain version
+
+`Scheduler.event_loop_normal()`, reduced to its core:
+
+```python
+while True:
+    recv_reqs = self.recv_requests()              # rank 0 reads, then broadcasts
+    self.process_input_requests(recv_reqs)        # new requests → waiting queue
+    batch = self.get_next_batch_to_run(...)       # decide
+    if batch:
+        result = self.run_batch(batch)            # forward + sample
+        self.process_batch_result(batch, result)  # append tokens, finish, stream
+    else:
+        self.on_idle()                            # self-check, reset statistics
+    self.last_batch = batch
+```
+
+Everything the runtime does is a refinement of these lines. The loop is single-threaded, which removes a large class of bugs. Work that would block it, such as compiling grammars or reading storage, goes to background threads and is polled.
+
+### 5.2 Variants
+
+`dispatch_event_loop` selects the loop at startup: normal, overlap, one for pipeline parallelism, and versions for prefill and decode servers in disaggregation. They share the functions above and differ in their order and in which queues they maintain.
+
+---
+
+## 6. What the CPU Does Between Two Steps
+
+Measured on a server with 500 running requests, in the plain loop:
+
+| Work | Typical time |
+|---|---|
+| Receive and broadcast requests | 0.1–0.3 ms |
+| Update requests with the new tokens, check stop conditions | 0.5–1.5 ms |
+| Build the next batch (indices, positions, sampling parameters) | 0.3–1 ms |
+| Match and insert in the radix tree (when prefilling) | 0.2–2 ms |
+| Launch the forward pass | 0.3 ms with a CUDA graph, 5–20 ms without |
+| Send results | 0.1–0.5 ms |
+
+Three of these items grow with the batch: updating requests, building tensors, and sending results. At 2,000 requests, they alone take 5 to 10 ms in Python. Moving loops into vectorized tensor operations, keeping state on the GPU, and porting hot parts to Rust have been continuous work since 2024, and each release notes some of it.
+
+Added up, that is 2 to 5 ms with graphs. If the GPU step takes 10 ms, the GPU is idle for 20 to 30% of the time. The figures depend on CPU and version. The structure does not: *CPU time grows with the number of requests, and GPU time per step barely does* (File 01). The faster the GPU, the worse the ratio. This is why the overlap scheduler was written.
+
+---
+
+## 7. The Overlap Scheduler
+
+### 7.1 The obstacle
+
+To overlap, the CPU must launch step N+1 before step N has finished. But the input of step N+1 is the token that step N samples. Two facts resolve this:
+
+- The *GPU* needs the token value. The *CPU*, for launching, does not.
+- The CPU needs to know only that there *will be* a token, and where it will be stored.
+
+### 7.2 The future map
+
+SGLang keeps a buffer on the GPU with one entry per request slot, called the **future map**. The sampler of step N writes its tokens into it. The first operation of step N+1 reads them from there:
+
+```python
+# launch step N
+logits  = forward(batch_N)
+tokens  = sample(logits)
+future_map.output_tokens_buf[batch_N.req_pool_indices] = tokens
+
+# launch step N+1, before the CPU has seen `tokens`
+input_ids = future_map.output_tokens_buf[batch_N1.req_pool_indices]
+logits    = forward(...)
+```
+
+Follow two requests in slots 3 and 17 through three steps:
+
+| Launch | GPU reads from the map | GPU writes to the map | What the CPU knows at launch |
+|---|---|---|---|
+| Prefill of both | nothing; prompts come from the host | slot 3: "The", slot 17: "Yes" | Lengths 10 and 3 |
+| Decode 1 | "The", "Yes" | slot 3: " answer", slot 17: "." | One more token each, values unknown |
+| Decode 2 | " answer", "." | slot 3: " is", slot 17: *end* | Now it learns "The" and "Yes" |
+| Decode 3 | " is", *end* | slot 3: " 42", slot 17: junk | Learns " answer" and "." |
+| Decode 4 | " 42" | slot 3: … | Learns " is" and *end*. Slot 17 finishes, its junk token is dropped |
+
+The CPU is always behind by one step, and it does not matter, because nothing it decides in the meantime needs the values.
+
+Both launches only append work to a CUDA stream and return at once. The GPU executes them in order, so the value is there when it is needed. In parallel, the tokens are copied to host memory on a separate **copy stream**. When the copy is complete, an event signals this, and the CPU can process the results of step N while the GPU is already at step N+1.
+
+Sequence lengths and, with speculative decoding, the draft inputs and hidden states are relayed in the same way.
+
+### 7.3 The timeline
+
+```
+Plain:     CPU │prep 1│            │proc 1, prep 2│            │proc 2 …
+           GPU        │███ step 1 ███│   idle       │███ step 2 ███│
+
+Overlap:   CPU │prep 1│prep 2│proc 1│ prep 3 │proc 2│ prep 4 │proc 3 …
+           GPU        │███ step 1 ███│███ step 2 ███│███ step 3 ███│
+```
+
+The step time falls from `CPU + GPU` to `max(CPU, GPU)`. With 4 ms of CPU and 10 ms of GPU time, throughput rises by 40%. With 4 ms and 50 ms, it rises by 8%. **The gain is largest for small models, large batches, and fast GPUs.** Some typical cases:
+
+| Case | CPU | GPU | Plain | Overlap | Gain |
+|---|---|---|---|---|---|
+| 8B on B200, 500 requests | 4 ms | 5 ms | 9 ms | 5 ms | 80% |
+| 8B on H100, 200 requests | 2 ms | 9 ms | 11 ms | 9 ms | 22% |
+| 70B on 4 H100, 256 requests | 3 ms | 30 ms | 33 ms | 30 ms | 10% |
+| Large MoE on 72 GPUs, 4,000 requests | 5 ms per rank | 40 ms | 45 ms | 40 ms | 12% |
+
+If the CPU needs *longer* than the GPU, overlap hides only part of it, and the CPU sets the pace. Then the remedies of §4 and a faster processor help, or fewer requests per scheduler through data parallelism.
+
+### 7.4 The loop
+
+```python
+while True:
+    self.process_input_requests(self.recv_requests())
+    early = self.should_process_last_batch_early(self.last_batch)
+    if early:
+        self.pop_and_process()                     # results of step N first
+    batch = self.get_next_batch_to_run(...)
+    if batch:
+        result = self.run_batch(batch)             # launches, does not wait
+        self.inflight_steps.push(batch.copy(), result)
+    if self.last_batch and not early:
+        self.pop_and_process()                     # waits for the copy of step N
+    self.last_batch = batch
+```
+
+Results arrive one step late. This has consequences:
+
+**One wasted token.** The CPU learns that a request ended with an end-of-sequence token only after the next step has been launched. That step computes one token too many for it, which is discarded. The cost is about `1/L` for `L` output tokens: 0.5% for 200 tokens, 10% for 10 tokens. Ending by `max_tokens` is predictable, so no waste occurs there.
+
+**Memory is held one step longer.** A finished request's slots cannot be released while a launched step may still write to them.
+
+**Batches must be copied.** The scheduler changes the running batch while the results of an older version are pending. `batch.copy()` keeps a snapshot of the parts that are needed.
+
+### 7.5 When it steps back
+
+`should_process_last_batch_early` forces the old order when the next step truly depends on the values of the last one:
+
+- a grammar must advance by the actual token before the next mask can be computed (in many cases only the *sampling* is delayed, File 08 §28);
+- a custom logits processor needs the output history on the CPU;
+- the environment variable `SGLANG_DISABLE_OVERLAP_AFTER_PREFILL` asks for results of a prefill to be processed at once, which sends out the first token a little earlier.
+
+`--disable-overlap-schedule` switches the mechanism off, which is useful when looking for a bug.
+
+vLLM's asynchronous scheduling rests on the same idea (File 04 §13). There the placeholders live in the engine core, and the workers fill in the values.
+
+---
+
+## 8. Requests and Batches
+
+Three classes carry the state.
+
+**`Req`** is one request in the scheduler: input IDs, output IDs, sampling parameters, the matched prefix (`prefix_indices`, `last_node`), its slot in `req_to_token`, its grammar, and its finish reason.
+
+**`ScheduleBatch`** is a set of requests that run together, plus tensors with one row per request: slot numbers, sequence lengths, sampling parameters. It knows how to change itself: `prepare_for_extend`, `prepare_for_decode`, `filter_batch` (drop finished requests), `merge_batch` (add newly prefilled ones), `retract_decode`.
+
+**`ForwardBatch`** is what the model sees: GPU tensors only.
+
+| Field | Shape | Meaning |
+|---|---|---|
+| `input_ids` | `[T]` | All tokens of the step, concatenated |
+| `positions` | `[T]` | Their positions, for RoPE |
+| `req_pool_indices` | `[B]` | Row of each request in `req_to_token` |
+| `seq_lens` | `[B]` | Total length of each sequence |
+| `out_cache_loc` | `[T]` | KV slot into which each token's K and V are written |
+| `extend_seq_lens`, `extend_prefix_lens` | `[B]` | For prefill: new and cached lengths |
+
+Here `T` is the number of tokens in the step and `B` the number of requests. In a decode step, `T = B`. There is no padding, because the attention kernels understand sequences of different lengths.
+
+**An example.** Two requests are prefilled. A has 10 tokens, of which 4 are cached. B has 3, none cached.
+
+```
+input_ids           = [a4 a5 a6 a7 a8 a9  b0 b1 b2]
+positions           = [ 4  5  6  7  8  9   0  1  2]
+req_pool_indices    = [17, 3]
+seq_lens            = [10, 3]
+extend_seq_lens     = [ 6, 3]
+extend_prefix_lens  = [ 4, 0]
+out_cache_loc       = [804 805 806 960 961 962  120 121 122]
+```
+
+The attention kernel reads row 17 of `req_to_token` to find all 10 slots of A, including the four that belong to the cached prefix.
+
+---
+
+## 9. Choosing the Next Batch
+
+`get_next_batch_to_run` implements a simple rule: **prefill first**.
+
+```
+1. Merge: requests that finished their prefill in the last step join the running batch.
+2. Drop finished requests.
+3. Try to build a prefill batch from the waiting queue.
+4. If there is one, run it. Otherwise run one decode step for the running batch.
+```
+
+A step is therefore *either* prefill *or* decode, unlike in vLLM, which mixes both in each step (File 04 §4).
+
+**Why prefill first?** Waiting requests see their first token as soon as possible, and the decode batch grows quickly, which is good for throughput. **The price:** all running requests pause while a prefill step runs. A burst of prompts produces several prefill steps in a row and a visible gap in every stream.
+
+The following settings limit the gap:
+
+| Setting | Effect |
+|---|---|
+| `--chunked-prefill-size` | Splits long prompts, so that one prefill step stays short |
+| `--max-prefill-tokens` (default 16,384) | Upper limit for one prefill batch |
+| `--prefill-max-requests` | Limit by number of requests |
+| `--prefill-decode-interval` | At least this many decode steps between two prefills |
+| `--enable-mixed-chunk` | Adds the running requests to the prefill batch, as vLLM does |
+
+**A worked comparison.** 100 running requests, a decode step of 15 ms, and a 32,000-token prompt arriving. Prefill runs at 40,000 tokens per second.
+
+| Configuration | Gap seen by running requests | TTFT of the new request |
+|---|---|---|
+| No chunking | 800 ms once | 0.8 s |
+| Chunks of 8,192 | 4 prefill steps in succession: 800 ms in total | 0.8 s |
+| Chunks of 8,192, `--prefill-decode-interval 4` | 4 gaps of 205 ms, with 4 tokens between them | 1.0 s |
+| Chunks of 2,048, mixed | 16 steps of about 65 ms | 1.1 s |
+
+**A burst.** 20 prompts of 4,000 tokens arrive within 100 ms. With the default limit of 16,384 tokens per prefill batch, they are processed in five batches of 400 ms. For two seconds, no running request receives a token. The *average* inter-token latency over a minute hardly changes, and only the P99 and the users notice. This is the pattern behind most reports of "SGLang stutters under load", and one line of configuration removes it.
+
+In the table, the second row is instructive. *Chunking alone does not help running requests if the next chunk always comes first.* It limits memory use per step. To protect the streams, chunks must alternate with decoding, or be mixed with it. If inter-token latency has a strict target, use the interval, mixing, or disaggregation (§25).
+
+---
+
+## 10. Admission: How Many Requests Fit?
+
+### 10.1 The question
+
+A request needs memory for its prompt now and for its output later. The output length is unknown. Reserve the maximum (`max_new_tokens`), and most memory stays unused, since typical answers are much shorter. Reserve nothing, and memory runs out during decoding.
+
+### 10.2 SGLang's estimate
+
+The `PrefillAdder` walks through the waiting queue and admits requests while a **memory budget** lasts:
+
+```
+budget = free slots + evictable cached tokens
+       − Σ over running requests of  ratio · remaining_max_new_tokens
+```
+
+A *new* request is charged its uncached prompt and its full remaining maximum, clipped at 4,096. A *running* request is charged only a fraction, `new_token_ratio`. This number is the interesting part:
+
+- It starts at `0.7 · conservativeness`.
+- It falls linearly over 600 decode steps to 14% of its starting value, that is, to about 0.1.
+- After a retraction (§11), it is raised to the value that current experience suggests.
+- When the server becomes idle, it returns to the start.
+
+So the scheduler begins cautiously and becomes bolder as long as nothing goes wrong. It is a control loop with one variable. `--schedule-conservativeness` shifts its range: 0.3 for traffic with `max_tokens` far above real output lengths, 1.3 if retractions are frequent.
+
+### 10.3 An example
+
+A pool of 200,000 slots. 100 requests are running with 1,000 tokens each and 2,000 of their maximum left. The ratio has fallen to 0.2. Nothing is evictable.
+
+```
+free slots                     200,000 − 100,000      = 100,000
+reserved for running requests  100 · 2,000 · 0.2      =  40,000
+budget                                                =  60,000
+cost of a new request          1,500 prompt + 2,048 max = 3,548
+admitted                       60,000 / 3,548         =  16 requests
+```
+
+With a fixed ratio of 1.0, the reservation would be 200,000, and *no* request would be admitted, although half of the memory is free.
+
+**The ratio over time.** Suppose requests allow 4,096 output tokens and really produce 400 on average. A perfect ratio would be about 0.1. The scheduler starts at 0.7 and admits too few requests: at first the pool is only a third full. After 600 decode steps, about 15 seconds, the ratio is 0.1, and the pool fills up. This is why the first half minute of a benchmark looks poor, and why short benchmarks underestimate SGLang. With honest `max_tokens` values from the clients, the effect disappears.
+
+The opposite case is dangerous. Requests allow 1,000 tokens and nearly all of them use 950. A ratio of 0.1 admits far too many, all of them grow, and the pool overflows after a while. Retractions follow, and the ratio is corrected upwards. The controller oscillates if traffic alternates between the two types. A fixed, higher conservativeness is better in that case.
+
+### 10.4 Other limits
+
+A batch also ends when `--max-prefill-tokens`, the chunk size, `--max-running-requests`, or a component pool such as recurrent states is exhausted. The last request that does not fit completely is **chunked**: its first part is computed now. Only one request per scheduler can be in this state.
+
+`--max-queued-requests` limits the waiting queue. Requests beyond it are refused immediately, which is better for clients than a timeout (File 04 §16).
+
+---
+
+## 11. Retraction
+
+When the running batch cannot get a slot for every next token, even after evicting cached prefixes, some requests must give way. SGLang calls this **retraction**.
+
+1. Order the running requests by the number of tokens they have generated. Those with the *fewest* outputs are taken first, and among equals the one with the longest prompt.
+2. Remove one, put its tokens into the radix tree, and return it to the waiting queue.
+3. Repeat until the rest can continue for a number of steps.
+4. Raise `new_token_ratio`, so that admission becomes more careful.
+
+The choice protects progress: a request that has produced 3,000 tokens is worth more than one that has produced 5. vLLM takes the most recently *admitted* request instead (File 04 §14), which leads to a similar choice in most cases.
+
+Since the retracted tokens go into the tree, the request may find most of its KV again when it returns, provided memory pressure did not evict it. If a single request does not fit even alone, it is aborted with an error, and the server continues.
+
+The log shows it: `KV cache pool is full. Retract requests. #retracted_reqs: 1, #new_token_ratio: 0.12 -> 0.31`. A few per hour do no harm. A steady stream means that work is being done twice.
+
+**The cost of one retraction.** A request with 8,000 prompt tokens and 500 outputs is retracted. If its KV survives in the tree, it only waits. If it is evicted, 8,500 tokens must be prefilled again: 0.2 s of the entire machine at 40,000 tokens per second, during which 250 other requests could have received about 10 tokens each. Its own user sees a pause of a few seconds in the middle of a sentence. One such event per second would consume a fifth of the server.
+
+---
+
+## 12. A Request's Timeline
+
+A prompt of 3,000 tokens, of which 2,048 are cached, 300 output tokens, on a server with 200 running requests:
+
+| Time | Event |
+|---|---|
+| 0.0 ms | HTTP request arrives |
+| 1.5 ms | Template applied, tokenized, sent to rank 0 |
+| 4 ms | The scheduler receives it at its next iteration and broadcasts it |
+| 4.2 ms | Prefix match: 2,048 tokens. Node locked |
+| 4.5 ms | Admitted: 952 tokens to compute. Slots allocated, batch launched |
+| 14 ms | The GPU finishes the current decode step and begins the prefill |
+| 40 ms | Prefill finished, first token sampled |
+| 42 ms | Token on the CPU, prompt inserted in the tree, token sent to the detokenizer |
+| 43 ms | First chunk sent to the client |
+| 43 ms – 5 s | One token per decode step, about every 16 ms |
+| 5 s | End-of-sequence token seen, one step late. Output inserted, node unlocked |
+
+Queueing is absent here because the server has free memory. In overloaded servers it dominates everything else, and no optimization in this file changes that.
+
+---
+
+## 13. The Model Runner
+
+`TpWorker` is a thin layer around **`ModelRunner`** (`srt/model_executor/model_runner.py`), which owns everything on one GPU. Its initialization order explains most startup messages:
+
+```
+1. distributed setup          process groups for TP, DP, EP, PP
+2. model configuration        architecture, quantization, attention backend
+3. load weights               §21
+4. size the memory            §14
+5. create pools               KV, states, req_to_token
+6. attention backend          kernels, workspaces
+7. warm up and capture        CUDA graphs, §17–18
+```
+
+For each batch, `forward()` chooses one of the **runners**: the decode graph runner, the prefill graph runner, or the eager runner for shapes that were not captured. All of them end in the model's `forward(input_ids, positions, forward_batch)`.
+
+A model in SGLang is an ordinary PyTorch module built from the runtime's layers: `VocabParallelEmbedding`, `QKVParallelLinear`, `RowParallelLinear`, `RadixAttention`, `ParallelLMHead`. The class `RadixAttention` contains no radix tree. It is only the interface through which layers call the attention backend. Over 100 model families are implemented in `srt/models/`, and others run through a wrapper around Hugging Face Transformers.
+
+**Adding a model.** For an architecture that resembles existing ones, the work is limited:
+
+1. Copy the closest relative in `srt/models/`, for example `llama.py`.
+2. Replace layers where the new model differs. Use the runtime's parallel layers and not `nn.Linear`, or TP and quantization will not work.
+3. Give each attention layer its `layer_id`. The KV pool is indexed by it, and duplicate IDs make two layers overwrite each other.
+4. Write `load_weights`: a mapping from checkpoint names to parameters, including fused ones (`q_proj`, `k_proj`, `v_proj` into one `qkv_proj`).
+5. Export the class in `EntryClass`. The registry matches it with `architectures` in `config.json`.
+6. Compare logits with the Hugging Face implementation, with one GPU and then with two, for prompts longer than one chunk. Differences that appear only from the second chunk on point to positions, and differences only with TP point to a wrong split.
+
+Models outside the repository can be registered through the variable `SGLANG_EXTERNAL_MODEL_PACKAGE`.
+
+**Two models in one process.** With speculative decoding, target and draft share the process but may need different kernels, quantization, or expert layouts. Since 2026, such choices are resolved once per model *role* and looked up through a scoped context, and no longer through global flags.
+
+---
+
+## 14. Memory Accounting
+
+### 14.1 The parts
+
+```
+GPU memory = weights + KV pool + (state pool) + CUDA graphs + activations + reserve
+             └──────── mem_fraction_static ──────┘
+```
+
+`--mem-fraction-static` covers **weights and pools together**. The rest is for graphs, temporary tensors, communication buffers, and sampling. This differs from vLLM's `--gpu-memory-utilization`, which describes the total use of the process.
+
+If the option is not set, SGLang derives a value from the GPU size, the chunk size, the number of graph shapes, and the parallel layout.
+
+### 14.2 An example
+
+A 70B model in FP8 on 4 H100 (80 GB each, 79 GB usable):
+
+```
+weights per GPU             70 GB / 4                       = 17.5 GB
+fraction 0.88               0.88 · 79                       = 69.5 GB
+KV pool per GPU             69.5 − 17.5                     = 52.0 GB
+KV per token and GPU        80 layers · 2 · 2 heads · 128 · 1 byte (FP8) = 41 KB
+slots                       52.0 GB / 41 KB                 ≈ 1.27 million tokens
+left for everything else    79 − 69.5                       =  9.5 GB
+```
+
+The startup log ends with a line that includes `max_total_num_tokens`, `chunked_prefill_size`, `max_running_requests`, `context_len`, and `available_gpu_mem`. The last value tells you whether to change the fraction: with more than 8 GB free, raise it, and with less than 5 GB, expect trouble under load.
+
+### 14.3 When memory runs out
+
+- *At startup:* lower the fraction or the largest graph batch size.
+- *During prefill of long prompts:* lower `--chunked-prefill-size`, since activations grow with the number of tokens per step.
+- *During decoding:* lower `--max-running-requests` or the largest graph batch.
+- *Retraction, no crash:* this concerns the pool, not the GPU (§11).
+
+Unlike a full KV pool, a real out-of-memory error from CUDA ends the process. Keep a reserve.
+
+---
+
+## 15. Attention Backends
+
+### 15.1 The interface
+
+The model calls the attention backend with Q, K, V, and the `ForwardBatch`. The backend does three things:
+
+1. write the new K and V into the slots `out_cache_loc`;
+2. arrange how the kernel finds all K and V of each sequence: as a page table, as index pointers, or by copying into a contiguous buffer;
+3. call the kernel, one for prefill (`forward_extend`) and one for decode (`forward_decode`).
+
+### 15.2 The choices
+
+**Standard attention (MHA, GQA)**
+
+| Backend | Notes |
+|---|---|
+| `trtllm_mha` | Default on Blackwell. NVIDIA's precompiled kernels, distributed with FlashInfer. Pages of 16 to 128 |
+| `fa3` | Default on Hopper in most cases. FlashAttention-3 |
+| `flashinfer` | Broad support, default on older GPUs |
+| `fa4` | FlashAttention-4, written in CuTe DSL, compiled at run time |
+| `triton` | Portable: AMD, Intel, and NVIDIA. The reference for new features |
+| `torch_native`, `flex_attention` | PyTorch, for debugging |
+| `aiter`, `wave` | AMD |
+| `ascend`, `intel_amx`, `intel_xpu` | Other hardware |
+
+**MLA**
+
+| Backend | Pages | Notes |
+|---|---|---|
+| `flashinfer` | 1 | Hopper and Blackwell |
+| `flashmla` | 64 | DeepSeek's kernel |
+| `trtllm_mla` | 32, 64 | Blackwell |
+| `cutedsl_mla` | 32, 64 | Blackwell |
+| `triton`, `fa3`, `fa4` | 1 | |
+
+`--attention-backend` sets one for everything, and `--prefill-attention-backend` and `--decode-attention-backend` allow different ones. Mixed choices can pay off, since a kernel that is good at long prompts need not be the best for one token per sequence.
+
+If you specify nothing, SGLang selects by hardware and model and resolves conflicts, for example with FP8 KV, speculative trees, or determinism. **Start with the default, and measure before you change it.** The kernels themselves are the subject of File 10.
+
+---
+
+### 15.3 What a page table costs and saves
+
+A detail explains why page size and backend are linked (File 08 §9). A kernel that works on arbitrary slots reads an index for each token: for 200 requests with 10,000 tokens each, that is 2 million indices or 8 MB per layer. This is little compared with the 4 GB of KV that the layer reads. The larger cost is the irregular access: K vectors of neighbouring tokens may lie anywhere, so hardware prefetching and wide loads are of no use. With pages of 64 tokens, the kernel reads one index per page and then 64 consecutive vectors at full speed. The precompiled Blackwell kernels rely on this and refuse other layouts.
+
+When the pool's page size differs from what the kernel wants, some backends copy the KV of a batch into a contiguous buffer first. This works for short contexts and is ruinous for long ones, since it doubles the memory traffic of the largest item in §31.
+
+---
+
+## 16. Other Kernels
+
+The attention kernel gets the attention, but a step contains more:
+
+- **Linear layers:** PyTorch, Marlin, or CUTLASS kernels depending on quantization.
+- **MoE:** fused kernels that route, sort, and compute all experts in one operation, and that quantize activations on the way. On recent hardware, dispatch, computation, and combination across GPUs are merged into *MegaMoE*-type kernels (File 10).
+- **Recurrent layers:** Gated DeltaNet, Mamba, KDA.
+- **Normalization and RoPE:** small, but executed hundreds of times per step.
+- **Sampling.**
+
+Since version 1.0, these live in a separate package, `sglang/kernels/`, with groups of ahead-of-time and just-in-time compiled kernels, a registry, and a selector. The just-in-time path compiles small CUDA C++ kernels at first use and caches them, which spares the project a binary for every combination of CUDA and PyTorch.
+
+A practical effect: the first start after an update can take minutes longer. Keep the compile cache on persistent storage.
+
+---
+
+## 17. CUDA Graphs for Decoding
+
+### 17.1 The problem
+
+A decode step of an 80-layer model launches 1,000 or more kernels. Each launch costs the CPU 5 to 10 microseconds in PyTorch, including Python, dispatch, and argument handling. That is 5 to 15 ms per step, during which a fast GPU waits for work.
+
+### 17.2 Record and replay
+
+A **CUDA graph** records the sequence of kernels with all their arguments, and replays it with one call:
+
+```python
+# at startup, once per batch size
+graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(graph, pool=shared_pool):
+    output = model.forward(buf.input_ids[:bs], buf.positions[:bs], …)
+
+# at every step
+buf.input_ids[:bs].copy_(input_ids)        # same addresses, new contents
+…
+graph.replay()                              # about 0.1–0.3 ms
+```
+
+A graph stores *addresses* and *sizes*, not values. It follows that:
+
+- **Inputs must be copied into fixed buffers.** With the overlap scheduler, this copy comes from the future map and also runs on the GPU.
+- **Shapes are fixed.** A separate graph is needed for each batch size.
+- **Control flow is frozen.** `if` statements in Python run once, during recording.
+- **Memory must stay where it is.** Freeing or moving a tensor that a graph uses leads to silent corruption. Features such as sleep mode (§27) have to preserve the virtual addresses.
+
+### 17.3 Which batch sizes?
+
+Recording all sizes from 1 to 512 would take too long and too much memory. SGLang records
+
+```
+1, 2, 4, 8, 12,  16, 24, 32, … 256  (steps of 8),  272, 288, … 496  (steps of 16),  512, 544, …  (steps of 32)
+```
+
+up to `--cuda-graph-max-bs-decode`. A batch of 137 requests is padded to 144. The padding rows point to a dummy slot, and their results are ignored. The waste is at most a few percent, except for very small batches. Speculative decoding uses a denser list, because each row carries several tokens.
+
+Graphs are recorded from the largest to the smallest. All share one memory pool, so the largest determines the size of the temporary memory, and the smaller ones reuse it. In total this takes 1 to 3 GB, plus some tens of megabytes of driver memory per graph.
+
+*How many graphs?* Up to a batch of 256, the list has 36 entries, up to 512 it has 52, and up to 1,024 it has 68. At half a second to one second each, recording takes 20 to 60 seconds. If a server never runs more than 200 requests, a limit of 200 saves startup time and memory. If it regularly runs 600 with a limit of 256, every step above the limit runs without a graph, and that costs far more. *Set the limit equal to the largest batch you intend to run, and keep `--max-running-requests` in line with it.*
+
+### 17.4 Is a graph running?
+
+The log line for decoding contains `cuda graph: True`. If it says `False` in normal operation, the batch exceeds the largest recorded size, or a feature prevents graphs. Expect 30 to 100% longer steps for small models in this case.
+
+---
+
+## 18. CUDA Graphs for Prefill
+
+Prefill varies in two dimensions, batch size and token count, and some of its operations depend on the data. A single full graph does not work well. For large prefills this hardly matters, since the GPU is busy for tens of milliseconds and the launch cost disappears. With cached prefixes, however, prefills are often *short*: 200 new tokens after 20,000 cached ones. Then launching costs more than computing.
+
+SGLang uses **breakable CUDA graphs** here. The recording is cut into segments at functions that cannot be recorded, usually the attention call with its variable metadata:
+
+```
+segment 1 │ attention, layer 0 (eager) │ segment 2 │ attention, layer 1 (eager) │ …
+```
+
+Each segment replays as a graph, and the marked functions run normally in between. The shapes of the segments depend only on the number of tokens, which is padded to one of a list of sizes. Breakable graphs are the default for prefill on CUDA.
+
+`--cuda-graph-backend-decode` and `--cuda-graph-backend-prefill` accept `full`, `breakable`, or `disabled`. With `--debug-cuda-graph`, everything runs through the capture code but eagerly. This tells you whether a bug is in the graph or in the model.
+
+**Restoring graphs.** Recording takes from 20 seconds to a few minutes. With `--cuda-graph-persistence save`, the graphs and their memory layout are written to disk, and later starts load them. The technique (Foundry) hooks the driver so that all allocations receive the same addresses again. It is young. Test it before relying on it for autoscaling.
+
+---
+
+## 19. Sampling
+
+The final hidden states of the last positions go through the LM head and produce logits of shape `[B, vocab]`. For each request, the sampler applies in order: logit bias and penalties, grammar masks, temperature, and the top-k, top-p, and min-p filters, and then draws. All parameters are tensors with one value per request, so a batch may mix greedy requests with creative ones.
+
+If *all* requests are greedy, the sampler takes the argmax and skips the rest. A single request with `top_p = 0.9` forces the sorting path for the whole batch, which costs about a millisecond for large batches and vocabularies.
+
+**All ranks must agree.** Under TP, every rank computes the same logits, up to rounding in rare cases. If rank 0 samples "yes" and rank 1 "no", the sequences diverge, and all following output is garbage. Ranks therefore use the same random seeds. When grammars are involved, or on request (`SGLANG_SYNC_TOKEN_IDS_ACROSS_TP`), the sampled tokens are also broadcast.
+
+Penalties need the output history. It is kept as a GPU tensor of counts and updated by each step, so that overlapping remains possible.
+
+---
+
+## 20. Streaming Back
+
+After a step, the scheduler sends the new token IDs of all requests in one message to the detokenizer. Two difficulties arise there:
+
+**Characters across tokens.** A Chinese character or an emoji may consist of several tokens. Decoding a single token yields an invalid fragment. The detokenizer keeps two offsets per request, decodes a small window before and after the new token, and outputs the difference, but only if it does not end in an incomplete character.
+
+**Stop strings.** `"\nObservation:"` may be spread over several tokens. Text that could be the beginning of a stop string is held back until this is decided. The *scheduler* also checks stop strings on the last few tokens, since it is the one that must end the request.
+
+At 1,000 streams with 60 tokens per second each, the detokenizer handles 60,000 tokens per second, close to the limit of one Python process. `--detokenizer-worker-num`, a larger `--stream-interval`, and the Rust server are the remedies. The symptom is typical: GPU metrics are fine, but clients see tokens in clumps.
+
+---
+## 21. Loading Weights
+
+A 700 GB checkpoint read from network storage at 2 GB/s takes six minutes, and a server that takes six minutes to start cannot follow the load. `--load-format` offers alternatives:
+
+| Method | Idea | Typical use |
+|---|---|---|
+| `auto` | Read safetensors, each rank its own part | Default. Set multiple threads for fast disks |
+| Object storage (`s3://`, `gs://`) | Stream directly, without a local copy | Cloud deployments |
+| `remote_instance` (**R-Fork**) | Copy weights from the GPUs of a *running* server over NCCL or RDMA | Scaling out |
+| Weight cache daemon | A separate process keeps the weights in GPU memory while the server restarts | Upgrades and crashes |
+| Checkpoint engine | Several processes and nodes load in parallel and broadcast | Large multi-node servers, RL |
+| `dummy` | Random weights | Performance tests without a download |
+
+R-Fork is the most interesting for elastic services. A 100 GB share per GPU moves over a 400 Gb/s link in about two seconds. Afterwards, the other parts of startup dominate: process start and imports (10 to 30 s), kernel compilation, and graph capture (§18). The log and the metric `sglang:startup_time_seconds` show how the time is distributed. Measure before optimizing, because on many systems the weights are not the largest part.
+
+---
+
+## 22. Tensor Parallelism in the Runtime
+
+Each GPU runs a scheduler process, and layers are split as in File 05 §3. Per step, the communication is:
+
+- broadcast of new requests, on the CPU, only if there are any;
+- one all-reduce after attention and one after the MLP in each layer;
+- an all-gather of logits for sampling.
+
+Small all-reduces dominate decoding. With 1,000 requests and a hidden size of 8,192 in BF16, each carries 16 MB. At 100 requests it is 1.6 MB, and the fixed latency of 10 to 20 microseconds is what counts, twice per layer and 160 times per step for 80 layers: 2 to 3 ms.
+
+NCCL calls are part of the CUDA graph, so all ranks must record and replay the same graphs in the same order. If one rank fell back to eager mode, the others would wait forever. This is another reason why decisions have to be deterministic.
+
+---
+
+## 23. Data Parallelism: Two Kinds
+
+### 23.1 Replicas
+
+`--dp-size 4` starts four complete copies of the model behind one address. A dispatcher distributes requests by `round_robin`, `total_requests`, or `total_tokens` (`--load-balance-method`). It does not look at prefixes. For real deployments, start separate servers and put `sgl-router` in front, which provides cache-aware routing, health checks, retries, and independent restarts (File 08 §22).
+
+### 23.2 DP attention
+
+MLA models have a problem with TP. Their latent KV cache cannot be split by heads, so each of 8 ranks holds the *same* cache. **DP attention** (`--attn-dp-size 8`, formerly `--enable-dp-attention`) gives each rank its own requests for the attention part, while the experts of the MoE layers remain distributed over all GPUs:
+
+```
+rank 0:  requests A  → attention (local) ─┐                    ┌→ back to rank 0
+rank 1:  requests B  → attention (local) ─┼→ experts, all ranks ┼→ back to rank 1
+  …                                       │   (all-to-all)      │
+rank 7:  requests H  → attention (local) ─┘                    └→ back to rank 7
+```
+
+The cache holds eight times as many distinct tokens, and attention needs no all-reduce.
+
+### 23.3 The price: lockstep
+
+Since the expert layers communicate across all ranks, *every rank must take part in every step*. This has three consequences:
+
+- A rank without requests runs an **idle batch** with dummy data.
+- Ranks must agree before each step on what they do. A small all-gather exchanges token counts and forward modes (`prepare_mlp_sync_batch`).
+- **If one rank prefills, all wait.** 7 ranks that would decode in 20 ms are held for a prefill of 200 ms. With 8 ranks, it is likely that at any moment one of them has a prompt to process.
+
+How likely is that? Suppose each rank spends 10% of its time on prefill. The probability that *no* rank is prefilling is `0.9^8 = 43%`. In 57% of all steps, at least one rank holds the others up. With 72 ranks, it is `0.9^72 = 0.05%`: the decode ranks are practically *always* waiting for someone. A server designed for 20 ms per token then delivers a token every 100 ms or more.
+
+Remedies are to let ranks prefill *together*: the **prefill delayer** (`--enable-prefill-delayer`) holds back prefills for up to 30 passes until several ranks have some. A decode batch can also be converted into a prefill-type batch, so that all ranks run the same graph. The thorough solution is disaggregation, where decode servers never see a prefill. This is the main reason why all large MoE deployments disaggregate.
+
+---
+
+## 24. Pipeline Parallelism
+
+With `--pp-size`, each stage holds a part of the layers, and each has its own scheduler. The event loop for PP manages several **micro-batches**: while stage 1 computes batch A, stage 0 already computes batch B. Communication between stages is asynchronous. A stage posts its send, continues with other CPU work, and waits only when it must.
+
+The main application today is *long prompts*. The chunks of one prompt travel through the pipeline one behind the other. With 4 stages and 32 chunks, `32 + 3 = 35` chunk times are needed instead of `32 · 4 = 128` on one stage's hardware. That is an efficiency of 91%, with only one transfer of hidden states per boundary and chunk, which also works between nodes with moderate links.
+
+One complication: later chunks take longer than earlier ones, since they attend to a longer prefix. Stages then wait for each other. **Dynamic chunking** (`--enable-dynamic-chunking`) fits a quadratic model of the run time and makes later chunks smaller, so that all take about the same time. `--pp-async-batch-depth` adds batches in flight to hide the CPU work.
+
+To see the size of the effect, suppose a chunk of 8,192 tokens takes 200 ms at the start of a prompt and 1.5 ms more for every 1,000 tokens of prefix. At a prefix of 200,000 tokens, the same chunk takes 500 ms. Stage 0 then works on a slow chunk while stage 3 has long finished a fast one and waits. Reducing the late chunks to about 3,300 tokens brings all of them back to 200 ms, and the stages stay in step.
+
+---
+
+## 25. Disaggregation
+
+`--disaggregation-mode prefill` and `decode` start specialized servers. Their scheduler loops work with additional queues:
+
+```
+Prefill server:   bootstrap queue → waiting queue → (run) → inflight queue → done
+                  exchange addresses                          KV transfer running
+
+Decode server:    prealloc queue → transfer queue → waiting queue → running batch
+                  reserve slots     wait for the KV
+```
+
+1. The router sends the request to a prefill and a decode server, with a shared *room number*.
+2. The two find each other through a bootstrap server and exchange the memory addresses of the decode server's KV slots.
+3. The prefill server computes, chunk by chunk, and writes the KV directly into the remote GPU's memory by RDMA.
+4. When the last chunk and the first token have arrived, the decode server puts the request into its running batch.
+
+**What the reservation costs.** A prompt of 64,000 tokens waits 1 s in the prefill queue, is computed in 2 s, and then decodes for 10 s. With `early`, its slots on the decode server are occupied for 13 s, of which 3 s, or 23%, are unused or only partly filled. For prompts of 200,000 tokens with short answers, more than half can be wasted. With `prefill_complete`, the waste disappears, and the transfer takes place afterwards: at 70 KB per token and 40 GB/s, 64,000 tokens need 110 ms. That is the added time to first token.
+
+**When does the decode server reserve memory?** By default at the beginning (`early`), so that transfer and computation overlap. For long prompts, the slots then stay empty for seconds. `--disaggregation-decode-allocation-policy prefill_start` or `prefill_complete` reserve later. This makes better use of decode memory at the cost of a little time to first token.
+
+The transfer engines are Mooncake (default), NIXL, MORI on AMD, and Ascend. File 15 discusses the systems question: when disaggregation pays, and how many servers of each kind to use.
+
+---
+
+## 26. Mixture-of-Experts Execution
+
+Two flags control how MoE layers run.
+
+**Communication** (`--moe-a2a-backend`): `none` uses all-reduce or all-gather and suits a single node. `deepep`, `mooncake`, `nixl`, `flashinfer_nvlink_one_sided`, and `mori` move each token only to the GPUs that need it. Several of them have a *normal* mode for throughput and a *low-latency* mode with fixed shapes that works with CUDA graphs. With EP across servers, use the first for prefill and the second for decoding.
+
+**Computation** (`--moe-runner-backend`): `auto` selects between Triton, CUTLASS, DeepGEMM, TRTLLM-gen, and others by hardware and quantization.
+
+**Two-batch overlap** (`--enable-two-batch-overlap`). While tokens travel between GPUs, the GPU has nothing to do. TBO splits the batch into halves and interleaves them: one half computes while the other communicates.
+
+```
+Without:  │ compute AB │ send AB │ compute AB │ send AB │
+With:     A: │ compute │ send    │ compute │ send    │
+          B:           │ compute │ send    │ compute │ send │
+```
+
+If computing and sending take 10 ms each per layer group, the sequence for `n` groups shrinks from `20n` to about `10n + 5` milliseconds when each half needs 5 ms for either. In practice, halves are less efficient than the whole, and gains of 20 to 35% in prefill throughput are realistic. For prefill it nearly hides the communication, and it also halves the temporary memory. For decoding it helps only with large batches. *Single*-batch overlap instead runs shared experts or other independent work during the communication. vLLM's counterpart is DBO (File 05 §13).
+
+**Expert load balancing** (EPLB). Some experts are far more popular than others. SGLang records how often each is used, places additional copies of popular experts, and can recompute the placement during operation.
+
+**Elastic EP.** With 72 or more GPUs in one server, failures are routine. Elastic backends allow the remaining ranks to continue after the loss of one, with its experts served by copies elsewhere.
+
+**Paged Experts.** For the opposite situation, a large model on few GPUs, only `K` of the `E` experts per layer stay in GPU memory. The rest are copied from host memory when a step needs them. Unlike older offloading schemes, all computation stays on the GPU, and results do not change. It is a tool for limited hardware and not for high throughput.
+
+---
+
+## 27. Reinforcement Learning and Weight Updates
+
+During RL training, the engine generates samples, the trainer updates the weights, and the engine must load the new version, perhaps every minute. SGLang is widely used for this (verl, slime, Miles, AReaL), and the runtime has special functions for it.
+
+**Sleep and wake.** If trainer and engine share GPUs, the engine must give memory back. `/release_memory_occupation` frees the KV cache, the weights, or both, and `/resume_memory_occupation` takes the memory again. With `--enable-memory-saver`, physical memory is released while *virtual addresses* stay reserved, so CUDA graphs remain valid.
+
+**Updating weights.** From disk (simple and robust), from GPU tensors in the same machine through shared handles (fastest when co-located), or through a distributed process group or RDMA from the trainer. For a 70B model in BF16 on 8 GPUs, a disk path takes tens of seconds and the direct paths one to a few seconds.
+
+**After an update:** the KV cache is flushed, because old KV does not fit new weights (File 08 §38). Running requests can be aborted, paused and continued, or finished first. The response reports a *weight version*, so that the trainer knows which policy produced a sample.
+
+**Pausing.** In synchronous RL, all samples must finish before the update, and the longest answers hold up everyone. With a pause endpoint, the engine stops in the middle of generation, takes the new weights, and continues. Each token then belongs to a known weight version, and the trainer corrects for the mixture. This *asynchronous* style raises the utilization of the GPUs considerably, at the price of a more complicated algorithm.
+
+**A co-located cycle by numbers.** Eight GPUs with 80 GB each, a 32B model. During generation, weights (8 GB per GPU in BF16) and KV (60 GB) are resident. `/release_memory_occupation` returns 68 GB to the trainer in less than a second. After the training step, the new weights are copied from the trainer's tensors on the same GPUs in about a second, and `/resume_memory_occupation` maps the KV pool again. Without the memory saver, the CUDA graphs would have to be recorded anew in every cycle, which takes longer than all other steps together.
+
+**Determinism.** RL compares log-probabilities computed by the engine with those of the trainer. Differences act as noise or even as a systematic error. `--enable-deterministic-inference` uses *batch-invariant* kernels, whose results do not depend on what else is in the batch. This costs throughput. `--rl-on-policy-target` goes further and matches the numerics of a particular trainer.
+
+---
+
+## 28. Speculative Decoding in the Runtime
+
+File 12 covers the methods. Here is how they fit into the loop.
+
+The drafting and verification of one round form **one step** for the scheduler. The worker for speculative decoding wraps the target's `TpWorker` and, for each step:
+
+1. runs the draft model `k` times (or once, for block drafters);
+2. runs the target model on the `k + 1` tokens of each request;
+3. compares, accepts a prefix, and samples one more token;
+4. returns between 1 and `k + 1` tokens per request.
+
+All three parts have their own CUDA graphs.
+
+**With overlap.** The *number* of accepted tokens is now unknown when the next step is launched. The scheduler does not know sequence lengths. "Spec V2" solves this by relaying lengths through the future map like tokens: the GPU computes the new lengths, and the next step reads them there. On the CPU, slots are reserved for the *maximum* of `k + 1` tokens and corrected later.
+
+An example with `k = 4`. A request has 1,000 verified tokens. Round N drafts four and accepts two, plus one new token: the true length becomes 1,003. When round N+1 is launched, the CPU knows only that the length is between 1,001 and 1,005. It reserves slots up to position 1,010. The GPU knows 1,003 and writes the KV of round N+1 to positions 1,003 to 1,007, over the entries of the two rejected drafts. The results arrive, and the CPU releases what was reserved in excess. Without the relay, each round would have to wait for the CPU, and the overlap scheduler would have to be switched off for speculative decoding, as it was in early versions.
+
+**Adaptive steps.** For EAGLE with a single candidate per step, the engine can change `k` during operation according to the observed acceptance length. At high load, shorter drafts win, because every rejected token costs capacity that other requests need.
+
+---
+
+## 29. Long Contexts
+
+The runtime has several mechanisms for prompts of hundreds of thousands of tokens:
+
+- **Decode context parallelism** (`--dcp-size`) distributes the KV of one sequence over several GPUs by position. Each computes attention over its part, and the results are combined (File 05 §6).
+- **Prefill context parallelism** splits the prompt over GPUs during prefill.
+- **HiSparse** keeps the full KV on the host and a working set on the GPU, for models with sparse attention that read only a few thousand positions per step (File 13).
+- **Quantized KV cache:** FP8 in general, FP4 on some backends.
+
+They have in common that the scheduler must *know* about them, since they change what a slot means and how many tokens fit. This is why such features take months to be combined with all others, and why the documentation contains compatibility tables.
+
+---
+
+## 30. Beyond Text
+
+**Vision-language models.** The main process loads and resizes images, and the scheduler process runs the vision encoder, whose output replaces the embeddings of placeholder tokens. Encoder outputs are cached by content hash. With *encoder disaggregation*, separate servers do the encoding (File 14).
+
+**Embedding and reward models** run through the same scheduler with only a prefill step (`--is-embedding`).
+
+**Diffusion models** for images and video have their own engine in `sglang/multimodal_gen/`, with a different structure: a fixed number of denoising steps over a fixed-size latent, no KV growth, and other parallelization methods.
+
+**Diffusion language models** produce a block of tokens over several refinement steps. The scheduler treats blocks as units, which explains the `dllm` branches in the code.
+
+---
+
+## 31. A Step-Time Budget
+
+It is worth computing where the time goes for one configuration. Take a 70B model in FP8 on 4 H100, 256 running requests, 4,000 tokens each, with FP8 KV.
+
+```
+Weights read per GPU        17.5 GB / 3.35 TB/s                      = 5.2 ms
+KV read per GPU             256 · 4,000 · 41 KB = 42 GB / 3.35 TB/s  = 12.5 ms
+Matrix computation          256 tokens · 2 · 70e9 ops / 4 GPUs / 1,979 TFLOPS
+                            = 4.5 ms  (runs in parallel with reading the weights)
+All-reduce                  160 · ~25 µs                             = 4 ms
+Sampling, embedding, norm                                            ≈ 1 ms
+Ideal sum                                                            ≈ 23 ms
+At a realistic 75% of peak                                           ≈ 30 ms
+```
+
+- *Throughput:* `256 / 30 ms = 8,500` tokens per second for the machine, and 33 per second per user.
+- *CPU:* 256 requests need about 2 to 3 ms, well below 30. The overlap scheduler hides it completely. Without overlap, the step would take 33 ms.
+- *Launch:* without CUDA graphs, 80 layers with about 15 kernels each cost another 6 to 10 ms, partly hidden behind the GPU.
+
+What would help? KV reading is the largest item, so shorter contexts, FP4 KV, or a model with fewer KV heads. More GPUs reduce the first three items and not the all-reduce. A faster CPU changes nothing. The same exercise for an 8B model on one B200 gives a GPU step of 4 ms, and there the CPU is what matters. **Do this calculation before you tune.** It tells you which half of this file is relevant for you.
+
+---
+
+## 32. Reading the Log
+
+Two lines carry most of the information:
+
+```
+Prefill batch. #new-seq: 5, #new-token: 8192, #cached-token: 20480, token usage: 0.61, #running-req: 212, #queue-req: 3
+Decode batch. #running-req: 217, #token: 742310, token usage: 0.63, cuda graph: True, gen throughput (token/s): 7241.5, #queue-req: 0
+```
+
+| Observation | Meaning | Reaction |
+|---|---|---|
+| `token usage` > 0.95 and a queue | Memory limits the server | FP8 KV, higher static fraction, more GPUs |
+| `token usage` < 0.8 *and* a queue | Admission is too careful, or another limit applies | Lower conservativeness; check `max_running_requests` and the state pool |
+| Queue always 0 in a benchmark | The client is too slow | Raise concurrency |
+| `cuda graph: False` | Batch outside the recorded sizes | Raise `--cuda-graph-max-bs-decode` |
+| Many prefill lines between decode lines | Prefill pushes decoding aside | §9 |
+| `#cached-token: 0` with chat traffic | Cache not effective | File 08 §37 |
+| `Retract requests` | Admission too bold | Higher conservativeness |
+| Throughput falls while `#running-req` is constant | Contexts are growing | Expected: more KV per step |
+
+**An example of reading.** A user reports low throughput. The log says:
+
+```
+Decode batch. #running-req: 64, #token: 210400, token usage: 0.31, cuda graph: True, gen throughput (token/s): 2310.2, #queue-req: 187
+```
+
+The queue is long, so there is demand. Token usage is low, so memory is not the limit. Exactly 64 requests are running, a suspiciously round number. The cause is `--max-running-requests 64`, copied from an old guide. After removing it, 210 requests run at a token usage of 0.94, and throughput rises to 6,100 tokens per second, while the time per token grows from 28 to 34 ms. The numbers are illustrative, but the pattern is one of the most common in practice. *A queue together with low token usage always means that some limit other than memory is in force.* Candidates are the running limit, the state pool of hybrid models, the ratio of §10, and grammar compilation.
+
+With `--enable-metrics`, the same values appear as Prometheus metrics (`sglang:token_usage`, `sglang:gen_throughput`, `sglang:num_queue_reqs`, latency histograms). `--log-requests` with a level writes per-request data. Tracing with OpenTelemetry shows the stages of single requests across servers, which is most useful with disaggregation.
+
+---
+
+## 33. Benchmarks and Profiling
+
+Three tools measure at three levels:
+
+| Command | Includes | Use |
+|---|---|---|
+| `python -m sglang.benchmark.server_traffic` | Everything | Realistic results: TTFT, TPOT, throughput |
+| `python -m sglang.benchmark.server_batch` | HTTP and scheduler, one batch | Quick comparisons |
+| `python -m sglang.benchmark.model_batch` | Only the model runner | Kernels, without scheduling |
+
+If the first is much worse than the third, the time is lost in scheduling, batching, or the client.
+
+**A trace of a running server.** Set `SGLANG_TORCH_PROFILER_DIR` and call `/start_profile` and `/stop_profile`, or use `--profile` in the benchmark. The endpoints require the admin key. The result opens in Perfetto. Look first for *gaps* in the GPU row. Regular gaps between steps point to CPU limits. Gaps within a step mean waiting for communication or eager launches. No gaps at all mean that the GPU is busy, and then kernels decide.
+
+**Without a GPU.** The SGLang Simulator runs the real scheduler and cache with a latency model in place of the forward pass. It answers questions such as "what would a different policy do to our recorded traffic?" within minutes and without expensive hardware. Its predictions are only as good as the latency model, so use it for comparisons and not for absolute numbers.
+
+---
+
+## 34. When Things Go Wrong
+
+**The server hangs.** The GPUs are at 100% or 0%, and nothing comes out. Under parallelism the usual cause is that ranks disagree. After `--watchdog-timeout` (300 s) the process ends itself, so that the orchestrator can restart it. Set `--soft-watchdog-timeout` lower to get stack traces of all processes first. In production, 60 to 120 seconds is a sensible hard limit for models whose steps never take longer than a few seconds.
+
+**Garbage output.** Check in this order: chat template, quantization settings, a different attention backend, `--cuda-graph-backend-decode disabled`, `--disable-overlap-schedule`, `--disable-radix-cache`. The switch that fixes it names the guilty component. Garbage that begins only under load suggests memory corruption or stale KV.
+
+**Crashes.** With `--crash-dump-folder`, the server writes recent and running requests to a file when it dies. A script replays them against a new server, which turns "it crashes once a day" into something reproducible. The file contains user data, so protect it accordingly.
+
+**Slow start.** §21.
+
+**Everything is fine but slow.** §31 and §32.
+
+SGLang checks itself in idle moments: free slots plus tree slots must equal the size of the pool. If they do not, a slot has leaked, and the server reports it. This check has found many bugs, and an error message from it is worth an issue report.
+
+---
+
+## 35. Two Tuning Recipes
+
+### 35.1 Offline throughput
+
+Goal: process a million prompts as cheaply as possible.
+
+```bash
+sglang serve --model-path $MODEL \
+  --tp-size 4 --mem-fraction-static 0.92 \
+  --schedule-conservativeness 0.3 \
+  --schedule-policy lpm --stream-interval 32 \
+  --cuda-graph-max-bs-decode 1024
+```
+
+- Keep 100 to 2,000 requests in the queue. An empty queue means idle capacity, and a very long one only costs scheduling time.
+- Aim for a token usage above 0.9.
+- Prefer several small servers to one with a high TP size, as long as each has room for enough KV.
+- Sort the input by shared prefix before sending it. This is more effective than any scheduling policy.
+
+### 35.2 Interactive service
+
+Goal: a P99 inter-token latency of 50 ms and a P95 TTFT of 1 s.
+
+```bash
+sglang serve --model-path $MODEL \
+  --tp-size 4 --chunked-prefill-size 2048 --enable-mixed-chunk \
+  --max-running-requests 200 --max-queued-requests 100 \
+  --enable-metrics
+```
+
+- Compute from §31 the batch at which a step stays under the limit, and set it as `--max-running-requests`.
+- Limit the queue, and let the router send excess requests elsewhere.
+- Test with *bursty* arrivals (File 11).
+- If prefill still disturbs decoding, disaggregate.
+
+In both cases, change one option at a time, and note the result.
+
+---
+
+## 36. SGLang and vLLM Compared
+
+| | SGLang 1.0 | vLLM 0.36 |
+|---|---|---|
+| Scheduler | One per GPU, replicated | One per engine, plans sent to workers |
+| Step composition | Prefill first, separate batches; mixing optional | Prefill and decode mixed by token budget |
+| Overlap | Future map on the GPU | Placeholders, output handled asynchronously |
+| Admission | Estimate of future output, learned ratio | Waits for real demand, optional watermark; preemption as the safety valve |
+| When memory is full | Retract the request with the least output | Preempt the most recent or lowest priority |
+| Prefix cache | Radix tree | Chained block hashes |
+| Storage hierarchy | HiCache, integrated | Connectors, pluggable |
+| Prefill graphs | Breakable | Piecewise through `torch.compile` |
+| Compiler | Hand-written fused kernels, compile optional | `torch.compile` with fusion passes by default |
+| Extension | Change the code; hooks in some places | Plugin interfaces, stable APIs |
+| Code style | Large files, direct control flow | More layers and abstractions |
+
+In performance, the two have been close for years. Which one is ahead depends on the model, the hardware, and the month (File 17). The table suggests where to look for *differences in behaviour*: SGLang gives new requests a quicker start and disturbs running ones more, and vLLM does the opposite. Both can be configured to behave like the other.
+
+---
+
+## 37. Configuration Reference
+
+| Option | Default | Purpose |
+|---|---|---|
+| `--tp-size`, `--dp-size`, `--pp-size`, `--ep-size` | 1 | Parallelism |
+| `--attn-dp-size` | 1 | DP attention |
+| `--mem-fraction-static` | derived | Weights plus pools |
+| `--max-running-requests` | derived | Upper limit for the batch |
+| `--max-queued-requests` | none | Reject instead of queueing |
+| `--chunked-prefill-size` | derived | Tokens per chunk; -1 disables |
+| `--max-prefill-tokens` | 16,384 | Tokens per prefill batch |
+| `--prefill-decode-interval` | off | Decode steps between prefills |
+| `--enable-mixed-chunk` | off | Prefill and decode in one step |
+| `--schedule-policy` | `fcfs` | File 08 §11 |
+| `--schedule-conservativeness` | 1.0 | §10 |
+| `--attention-backend` | automatic | §15; separate options for prefill and decode |
+| `--cuda-graph-max-bs-decode` | derived | Largest recorded batch |
+| `--cuda-graph-backend-decode`, `-prefill` | `full`, `breakable` | §17, §18 |
+| `--disable-overlap-schedule` | off | For debugging |
+| `--stream-interval` | 1 | Tokens per message |
+| `--tokenizer-worker-num`, `--detokenizer-worker-num` | 1 | CPU capacity |
+| `--load-format` | `auto` | §21 |
+| `--watchdog-timeout` | 300 | §34 |
+| `--sleep-on-idle` | off | Saves CPU time on quiet servers |
+
+`sglang serve --help` prints all of them, several hundred. If you find yourself setting more than ten, ask of each one what would happen without it.
+
+---
+
+## 38. Frequently Asked Questions
+
+**Why does an idle server use 100% of a CPU core?** The scheduler loop polls, which gives the lowest latency. Use `--sleep-on-idle` if this bothers you.
+
+**How many CPU cores do I need?** One fast core per GPU for the schedulers, plus tokenizers, detokenizer, and threads for grammars and storage. Eight per GPU are comfortable. Clock speed matters more than the number of cores. In Kubernetes, avoid CPU limits that cause throttling, which looks like random latency spikes.
+
+**Why is the first request after startup slow?** Some kernels are compiled at first use. The built-in warm-up covers most cases, and you should send requests of typical shape before the instance receives traffic.
+
+**Can I change options at runtime?** A few, through the admin API: logging, adapters, storage backends, weights. Everything that changes memory or graphs requires a restart.
+
+**Do I need `torch.compile`?** Usually not. The important fusions are written by hand. It can help small models and unusual architectures.
+
+**Can two servers share one GPU?** Yes, if the sum of their memory fits: give each a suitable `--mem-fraction-static`. They then compete for the GPU without coordination, and latency becomes unpredictable. For many small models, one server with LoRA adapters is usually better (File 18).
+
+**Does SGLang support CPUs?** Small models run on recent Xeon processors with AMX. This is useful for tests and edge cases, and far from GPU performance.
+
+**Is the Rust server ready?** It covers the main APIs, and large users run it. Compare features you depend on, such as parsers and media types, before you switch.
+
+**Why is my token usage high although nobody is using the server?** Sessions, or a leak (§34).
+
+---
+
+## 39. Finding Your Way in the Code
+
+Reading order for a first visit, about 2,000 lines in all if you follow only the main path:
+
+1. `srt/entrypoints/engine.py`: which processes start, and with what.
+2. `srt/managers/scheduler.py`: `event_loop_normal`, then `get_next_batch_to_run`, `run_batch`, and `process_batch_result`. The file has nearly 9,000 lines. Ignore every branch that begins with a feature you do not use.
+3. `srt/managers/schedule_batch.py`: `prepare_for_extend` and `prepare_for_decode`.
+4. `srt/managers/scheduler_components/prefill_admission.py`: the `PrefillAdder`.
+5. `srt/mem_cache/radix_cache.py`: the basic tree.
+6. `srt/model_executor/model_runner.py`: `forward` and `sample`.
+7. `srt/models/llama.py`: a complete model in under a thousand lines.
+8. `event_loop_overlap` and `srt/managers/overlap_utils.py`.
+
+**Where features live:** `srt/speculative/`, `srt/disaggregation/`, `srt/eplb/`, `srt/lora/`, `srt/constrained/`, `srt/multimodal/`, `srt/arg_groups/` (every option with its default and validation, often better documented than the website).
+
+**A useful experiment:** start a server with a small model, a tiny pool (`--max-total-tokens 4096`), and `--log-level debug`, and send ten requests with a common prefix. Within a minute you see admission, cache hits, eviction, and retraction in the log.
+
+---
+
+## 40. Key Takeaways
+
+1. **One scheduler per GPU, next to the model.** Decisions are function calls, and determinism replaces communication.
+2. **Overlap needs only an address, not a value.** The future map lets the CPU launch a step whose input does not exist yet.
+3. **The cost of overlap is one step of delay:** a wasted token per finished request, and exceptions for grammars.
+4. **Prefill comes first by default.** This is good for TTFT and throughput, and bad for steady streams unless you limit it.
+5. **Admission is a bet on output length,** adjusted by experience. Retraction is the correction.
+6. **CUDA graphs remove launch cost** at the price of fixed shapes and fixed addresses.
+7. **DP attention multiplies the cache and couples the ranks.** Disaggregation resolves the coupling.
+8. **Compute the step time first.** Whether your problem is CPU, bandwidth, or communication follows from four divisions.
+
+---
+
+## 41. Source Pointers
+
+- **Code:** see §39. Kernels in `sglang/kernels/`, benchmarks in `sglang/benchmark/`, Rust server in `rust/`, router in `sgl-router/`.
+- **Documentation:** docs.sglang.io, in particular the pages on hyperparameter tuning, attention backends, breakable CUDA graphs, DP and DPA, PD disaggregation, expert parallelism, pipeline parallelism, SGLang for RL, and benchmarking.
+- **Papers and posts:** SGLang (arXiv 2312.07104); the LMSYS blog on the overlap scheduler (v0.4), on large-scale DeepSeek serving with disaggregation and EP, and on chunked pipelines.
+- **In this database:** File 04 for vLLM's scheduler, File 05 for parallelism, File 08 for the cache, File 10 for kernels, File 11 for benchmarking, File 12 for speculation, File 15 for disaggregation, File 18 for LoRA.

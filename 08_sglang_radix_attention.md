@@ -1010,7 +1010,7 @@ Milestones since then: XGrammar integration and the overlap scheduler (late 2024
 5. **Hybrid models change the rules.** Reuse needs checkpoints, and the scarcest component decides.
 6. **HiCache extends the same tree** to host memory and storage. Compute the break-even before you deploy it.
 7. **Constrained decoding is cheap** because almost all tokens can be classified in advance. Compiling the schema and designing it well are what remain.
-8. **With many replicas, the router decides the hit rate.**
+8. **With many replicas, the router decides the hit rate.** Choose and tune it with the same care as the engine.
 
 ---
 
