@@ -1,746 +1,1030 @@
 # Benchmarking, Performance Analysis, and Production Tuning
 
-> **PRIMARY reference file.** This file is the practical synthesis: how to measure LLM serving performance, analyze it against the roofline, and tune vLLM and SGLang for a target workload and SLO. It covers the metrics taxonomy (TTFT/TPOT/throughput/goodput), roofline analysis, the vLLM and SGLang tuning parameters in depth, benchmarking methodology, production deployment patterns, and profiling/debugging. It unifies the three layers — algorithms (Files 03–09), architecture (Files 04, 09), and kernels (File 10) — into a measurement-driven tuning discipline. Prerequisites: File 01 (roofline, goodput), and Files 03–10 for the mechanisms being tuned.
+> **Audience & scope:** A PRIMARY reference on measuring and improving inference performance: which metrics matter, how load shapes latency, how to run a benchmark that predicts production, how to tune vLLM and SGLang step by step, and how to get from a benchmark to a number of GPUs and a price per token. Most tables come from a small simulator that is printed in full, so that you can check and extend them.
+>
+> **Checked against:** vLLM 0.36.0 (`vllm bench`, `docs/benchmarking`, `docs/configuration`), SGLang 1.0.1 (`sglang.benchmark`), MLPerf Inference v6.1, and InferenceX. Last revised 2026-12-29.
 
 ---
 
 ## Table of Contents
 
-1. The Metrics Taxonomy
-2. Goodput: The Real Objective
-3. Roofline Analysis for LLM Serving
-4. vLLM Tuning Parameters
-5. SGLang Tuning Parameters
-6. Benchmarking Methodology
-7. Latency Under Load
-8. Comparing vLLM and SGLang
-9. Multi-GPU Scaling Efficiency
-10. Production Deployment Patterns
-11. Profiling and Debugging
-12. A Tuning Playbook
+- 1. The Metrics
+- 2. Percentiles, Windows, and Averages
+- 3. Goodput
+- 4. A Model of a Server
+- 5. A Simulator You Can Run
+- 6. The Load Curve
+- 7. Little's Law and Why There Is a Cliff
+- 8. Burstiness
+- 9. The Token Budget
+- 10. The Concurrency Limit
+- 11. Prefix Caching
+- 12. Bytes Per Token of KV
+- 13. Open and Closed Loops
+- 14. How Long Must a Test Run?
+- 15. Length Distributions
+- 16. Benchmark Tools
+- 17. Data Sets and Traces
+- 18. A Benchmark Protocol
+- 19. Common Mistakes
+- 20. Reading Published Results
+- 21. Comparing Engines Fairly
+- 22. Tuning: the Order of Work
+- 23. vLLM Options That Matter
+- 24. SGLang Options That Matter
+- 25. Case 1: A Chat Service
+- 26. Case 2: Retrieval and Summaries
+- 27. Case 3: Reasoning and Agents
+- 28. Scaling Across GPUs
+- 29. From Benchmark to Number of GPUs
+- 30. Cost Per Token
+- 31. Finding a Bottleneck
+- 32. Production Monitoring
+- 33. Regression Tests
+- 34. Tuning Myths
+- 35. Exercises With the Simulator
+- 36. Frequently Asked Questions
+- 37. Key Takeaways
+- 38. Source Pointers
 
 ---
 
-## 1. The Metrics Taxonomy
+## 1. The Metrics
 
-You cannot tune what you don't measure correctly. LLM serving has a specific set of metrics, and conflating them causes bad decisions.
-
-### 1.1 TTFT (Time To First Token)
-
-The time from request arrival to the first output token. Decomposes (File 04 §39) as `queue_wait + prefill_compute + scheduling_overhead`. Dominated by prefill latency for long prompts. For **streaming** applications (chat), TTFT is the dominant perceived-latency metric — the user waits for the response to *start*. Typical SLO: 200 ms–2 s depending on the application. Affected by: queue depth (load), prompt length, prefix-cache hits (which slash prefill), and whether decode-prioritized scheduling delays prefill admission (File 04 §26).
-
-### 1.2 TPOT (Time Per Output Token)
-
-The average time between consecutive output tokens after the first: `TPOT = (E2E_latency − TTFT) / (num_output_tokens − 1)`. Dominated by decode-step latency. For streaming, TPOT determines the *streaming speed* (tokens/sec the user sees) — it should exceed reading speed (~5–10 tokens/sec for humans, but applications often want much faster). Typical SLO: <50–100 ms (i.e. >10–20 tokens/sec). Affected by: batch size (more sequences share decode bandwidth → higher TPOT), context length (more KV to read), model size, and stalls from prefill interference (eliminated by chunked prefill, File 04 §17). Also called ITL (Inter-Token Latency).
-
-### 1.3 E2E Latency
-
-End-to-end: `TTFT + TPOT × (num_output_tokens − 1)`. The total time the user waits for the complete response. For non-streaming requests, this is what matters. Dominated by TPOT × output length for long generations (reasoning models, File 15 §long CoT).
-
-### 1.4 Throughput
-
-- **Output token throughput:** generated tokens/sec across all requests — the headline capacity metric.
-- **Total token throughput:** including prompt (prefill) tokens.
-- **Request throughput (RPS):** requests/sec.
-- **Per-GPU normalization:** tokens/sec/GPU — the cost-relevant metric (more GPUs trivially raise absolute throughput; per-GPU is what determines $/token).
-
-Throughput trades off against latency: larger batches raise throughput but raise TPOT (File 01 §11). The two cannot be maximized independently.
-
-### 1.5 Why means mislead
-
-Always look at **percentiles** (P50, P95, P99), not just means (File 04 §39.1). A deployment can have great P50 TTFT but terrible P99 — the tail is where queuing, preemption, and prefill-stalls bite, and where SLOs are usually defined. Reporting only averages hides the head-of-line-blocking and capacity-cliff behaviors that determine real user experience. A latency histogram (the engines' Prometheus metrics, File 07 §6) is the right tool.
-
----
-
-## 2. Goodput: The Real Objective
-
-Raw throughput is the wrong optimization target because it ignores latency constraints. The right target is **goodput**: the request rate served *while meeting the latency SLOs* (File 01 §11). For example: "requests/sec served with P95 TTFT < 2 s AND P99 TPOT < 100 ms." A configuration that achieves higher raw throughput by using huge batches (raising TPOT past the SLO) has *lower* goodput than one with smaller batches that meets the SLO — because the SLO-violating requests are effectively failures (a chat response streaming too slowly is a bad experience regardless of aggregate token throughput).
-
-Goodput maximization is the actual objective of all the scheduling and tuning machinery (Files 04, 09): chunked prefill, priority policies, the batch-size point on the throughput-latency curve, disaggregation — all exist to push the goodput frontier outward (serve more requests per GPU *within* the latency budget). This reframing is important: when tuning, you're not maximizing throughput or minimizing latency in isolation, but maximizing the rate of SLO-meeting requests. The benchmarking methodology (§6–7) measures goodput by sweeping load and finding the maximum rate that keeps the latency percentiles under their SLOs.
-
----
-
-## 3. Roofline Analysis for LLM Serving
-
-The roofline (File 01 §2) is the analytical foundation for understanding where performance comes from and where it's lost.
-
-### 3.1 Arithmetic intensity of the operations
-
-- **Single decode step (batch 1):** `2·num_params FLOP / (2·num_params bytes + KV bytes) ≈ 1 FLOP/byte` (BF16) — deeply memory-bound.
-- **Large-batch prefill (batch B, seqlen S):** `≈ B·S FLOP/byte` — compute-bound for large `B·S`.
-- **Break-even (ridge point):** compute-bound when `B·S ≥ peak_FLOPS / peak_bandwidth`. A100: `312e12 / 2e12 = 156` tokens in flight; H100 BF16: ~295; H100 FP8: ~590 (File 01 §2.2).
-
-### 3.2 Memory-bandwidth utilization (decode)
-
-For decode, the achievable performance is `bandwidth × arithmetic_intensity`, and the step time is bounded below by the bytes read divided by bandwidth. Worked (File 01 §15.2, File 02 §15.2): LLaMA-3 70B, batch 32, A100 (2 TB/s): bytes read ≈ `2 · 70e9 · 2 (BF16 weights) = 280 GB`; min decode step time `≥ 280 GB / 2 TB/s = 140 ms`. If the measured step time is 150 ms → `140/150 ≈ 93%` bandwidth utilization (well-optimized — the kernel is near the bandwidth roofline). If it's 280 ms → 50% utilization, indicating a kernel inefficiency (poor coalescing, File 10 §30) or overhead (launch overhead without CUDA graphs, File 10 §15.2). This is how you check whether decode is hitting its roofline: compute the theoretical min step time from bytes/bandwidth, compare to measured.
-
-### 3.3 FLOP utilization (prefill)
-
-For prefill, compute the theoretical min time from FLOPs/peak-FLOP-rate. Worked: LLaMA-3 70B, prefill batch 512 × seqlen 512, A100: FLOPs ≈ `2 · 512 · 512 · 70e9 ≈ 3.7e16`... (using `2·P·tokens`, tokens = 262144) ≈ `2 · 70e9 · 262144 ≈ 3.7e16 = 37 PFLOP`; min time `37e15 / 312e12 ≈ 118 ms`. If measured is 145 ms → `118/145 ≈ 81%` FLOP utilization (good). Below ~70% suggests inefficient GEMM kernels or small-batch underutilization. This checks whether prefill hits its compute roofline.
-
-### 3.4 Using the roofline to direct tuning
-
-The roofline tells you the *regime* (compute- or memory-bound) and the *gap to optimal*, which directs the fix:
-- Decode far below the bandwidth roofline → kernel inefficiency (FlashInfer? CUDA graphs? coalescing?) or overhead.
-- Prefill far below the compute roofline → GEMM efficiency, or batch too small (raise batch to fill the tensor cores).
-- Decode *at* the bandwidth roofline → to go faster, reduce bytes (quantization, GQA, FP8 KV) — you can't beat the bandwidth, only move less data.
-- Prefill *at* the compute roofline → to go faster, raise the roofline (FP8) — you can't beat the FLOP rate, only use faster tensor cores.
-
-This roofline-directed reasoning is the analytical core of performance tuning: measure where you are relative to the roofline, identify the regime and gap, and apply the matching lever.
-
----
-
-## 4. vLLM Tuning Parameters
-
-The key vLLM flags and how to set them (mechanisms in Files 03–07):
-
-### 4.1 `--max-num-batched-tokens`
-
-The per-step token budget (prefill + decode, File 04 §6). Higher → larger effective batches → higher throughput, but bigger per-step latency spikes (worse for chunked-prefill latency goals). With chunked prefill on, this also bounds the chunk size. Tune: raise for throughput-oriented offline jobs; for latency-sensitive serving, set so the per-step time meets the TPOT SLO (a step processing this many tokens shouldn't exceed the inter-token budget). Typical: 2048–8192, or higher for prefill-heavy throughput.
-
-### 4.2 `--max-num-seqs`
-
-The concurrency cap (File 04 §6.2, §27). The effective batch is `min(max_num_seqs, KV-memory limit, token budget)`. Set to `min(concurrency_need, memory-bound concurrency with margin)` for the *actual* context distribution (File 04 §27): for short context, raise it (memory allows more); for long context, lower it (memory binds, over-admission thrashes). The default 256 is fine for short-context chat, wrong for long-context (thrash) or wasteful for very short (under-batch).
-
-### 4.3 `--gpu-memory-utilization`
-
-The fraction of GPU memory for the KV pool after weights (File 03 §7). Default 0.9. Raise to 0.95 for max KV/throughput (risk: OOM on unexpected long sequences or profiling underestimate, File 03 §17.1); lower to 0.85 for safety. The single most impactful memory knob — it directly sets `num_gpu_blocks` and thus concurrency. Profile to find the safe maximum.
-
-### 4.4 `--enable-chunked-prefill` (+ chunk size)
-
-Enables chunked prefill (File 04 §7), smoothing prefill latency spikes for mixed traffic — default-on in recent versions. Smaller chunks → better decode-latency interleaving (lower P99 TPOT) but lower prefill throughput; larger → the reverse. Tune the chunk (via `max_num_batched_tokens` with chunked prefill on) so the per-step time meets the TPOT SLO (File 04 §17.3). Typical good values: 512–2048.
-
-### 4.5 `--tensor-parallel-size` and `--data-parallel-size`
-
-TP and DP degrees (File 05 §12). For a model that fits on few GPUs: TP=lowest-that-meets-latency × DP=rest (File 05 §16). For latency-critical: higher TP (more parallel compute). For throughput: lower TP × higher DP (less AllReduce overhead, linear scaling). Check head-divisibility (File 05 §2.3) and benchmark scaling efficiency (§9). For a 70B on 8×H100: TP=8 single replica (latency) or TP=4×DP=2 (throughput) — choose by whether TP=4 meets the TPOT SLO.
-
-### 4.6 `--num-scheduler-steps`
-
-Multi-step scheduling (File 04 §11.2). Default 1. Raise (4–8) for decode-heavy *offline* throughput (amortizes scheduler overhead) — but it harms interactive streaming (blindness window, File 04 §35). On the V1 engine (async scheduling, File 04 §14), this is largely unnecessary. Use for offline batch jobs, not interactive serving.
-
-### 4.7 Speculative decoding
-
-`--speculative-model`, `--num-speculative-tokens` (File 12). The draft size vs acceptance-rate trade-off: a 7B draft for a 70B target gets ~60–70% acceptance on chat, ~80% on code. Memory overhead: the draft weights + speculation KV. Tune `num_speculative_tokens` (K) — higher K proposes more but with diminishing acceptance; typical 3–5. Most beneficial when decode is the bottleneck (long outputs, low-to-moderate batch where the target has spare compute to verify).
-
-### 4.8 CUDA graphs and KV dtype
-
-`--enforce-eager` disables CUDA graphs (for debugging — leave graphs on for production, File 10 §15.2). `--kv-cache-dtype fp8_e5m2` halves KV memory, ~doubling KV-bound concurrency on H100+ (File 13). `--quantization fp8|awq|gptq` for weight quantization (File 06 §3, §12) — choose by the binding constraint (memory → W4A16; prefill compute → FP8).
-
----
-
-## 5. SGLang Tuning Parameters
-
-The SGLang equivalents (mechanisms in Files 08–09):
-
-### 5.1 `--mem-fraction-static`
-
-The fraction of GPU memory for static allocation (weights + CUDA graph buffers); the rest is the KV pool / radix cache (File 09 §32). Default ~0.88. Lower it to give RadixAttention more KV (higher prefix-cache hit rate, more concurrency); raise if OOMing on static allocation. The analog of vLLM's `--gpu-memory-utilization` (inverted sense — this is the *static* fraction). The key knob for prefix-cache effectiveness (File 08 §18).
-
-### 5.2 `--max-running-requests`
-
-Concurrency cap (File 09 §9.2), like vLLM's `--max-num-seqs`. Set below the memory-bound concurrency to avoid thrash. Tune to `num_kv_slots / avg_kv_per_request` for the actual context distribution.
-
-### 5.3 `--chunked-prefill-size`
-
-The chunked-prefill token budget (File 04 §7, File 09 §9). Smaller → better decode-latency interleaving; larger → higher prefill throughput. Radix-tree-aligned where possible. Tune for the TPOT SLO under prefill arrivals.
-
-### 5.4 `--attention-backend`
-
-`flashinfer` (default, fastest on NVIDIA), `triton` (AMD ROCm or fallback), `torch` (reference, debugging) — File 09 §7, File 10 §27. Always use FlashInfer for production NVIDIA. The backend must match the KV page size (File 03 §13).
-
-### 5.5 `--cuda-graph-max-bs`
-
-The max decode batch size captured as a CUDA graph (File 09 §16). Higher → more graph coverage (fewer eager fallbacks) but more graph memory (competing with KV). Set to cover the expected decode batch range. Geometric ladder up to this max (File 09 §16).
-
-### 5.6 `--enable-torch-compile` and `--enable-dp-attention`
-
-`--enable-torch-compile` (File 09 §24): extra fusion, mainly helps small models (<7B). `--enable-dp-attention` (File 09 §11): data-parallel attention for MoE serving (cheap attention, expert-parallel FFN) or long context. Enable for DeepSeek-style MoE.
-
-### 5.7 The shared tuning principle
-
-For both engines: **size the KV pool to hold the hot-prefix working set plus active KV**, **cap concurrency below the memory limit** (to avoid thrash), **enable chunked prefill** for mixed-traffic latency, **ensure FlashInfer + CUDA graphs are active**, and **configure parallelism** per the topology rules (File 05). Monitor the prefix-cache hit rate, KV utilization, and queue depth. The parameters differ in name but the underlying levers (memory split, concurrency, chunk size, parallelism, precision) are the same because the underlying mechanisms (paged/radix KV, continuous batching, chunked prefill, TP, quantization) are the same.
-
----
-
-## 6. Benchmarking Methodology
-
-Measuring serving performance correctly is harder than it looks; naive benchmarks mislead.
-
-### 6.1 Realistic traffic patterns
-
-The request distribution profoundly affects results:
-- **ShareGPT:** real chat traffic — mean input ~200 tokens, mean output ~200 tokens, but a *heavy tail* (some very long). The standard realistic chat benchmark.
-- **Alpaca:** shorter (input ~50, output ~100) — instruction-following.
-- **Code generation:** longer inputs (context + code), medium outputs.
-- **Document summarization:** very long inputs (8K+), short outputs — prefill-heavy.
-- **Reasoning (o1/R1-style):** short inputs, very long outputs (1K–10K) — decode-heavy (File 15 §long CoT).
-
-Benchmark on a distribution matching your *actual* workload — results from ShareGPT don't transfer to a summarization workload (opposite prefill/decode balance). The engines provide benchmark suites: vLLM's `benchmarks/benchmark_serving.py` and `benchmark_throughput.py`; SGLang's `python -m sglang.bench_serving`. Both can replay ShareGPT and synthetic distributions.
-
-### 6.2 Throughput vs latency benchmarks
-
-- **Throughput benchmark:** send all requests at once (or as fast as possible), measure total tokens/sec. Measures peak capacity but ignores latency. Use for capacity comparison, not SLO validation.
-- **Latency-under-load benchmark:** send requests at a controlled arrival rate (Poisson), measure the latency percentiles. This is the SLO-relevant benchmark (§7).
-
-### 6.3 Cold vs warm cache
-
-For prefix-sharing workloads (File 08), the prefix-cache hit rate depends on warmup:
-- **Cold benchmark** (empty cache): *underestimates* production throughput (no cache hits yet).
-- **Warm benchmark** (pre-populated cache): *overestimates* (all hits).
-- **Realistic:** replay actual traffic so the cache warms naturally, reaching the steady-state hit rate. Reporting throughput without specifying cache state is meaningless for prefix-heavy workloads (File 03 §31, File 08 §23). Always state the cache condition.
-
-### 6.4 Common benchmarking mistakes
-
-- Reporting throughput without latency (or vice versa) — they trade off; report the latency-throughput *curve* (§7).
-- Means instead of percentiles (§1.5) — hides the tail.
-- Unrealistic distributions (fixed-length prompts) — real traffic has variance that exercises scheduling.
-- Cold cache for prefix-heavy workloads — underestimates.
-- Too-short runs — don't reach steady state (queues, cache).
-- Ignoring warmup — the first requests pay kernel-compilation/autotuning cost (File 10 §23).
-
-A rigorous benchmark: realistic distribution, controlled arrival rate, warmed cache (or replayed traffic), steady-state measurement, latency percentiles reported across a load sweep, on the target hardware and parallelism config.
-
----
-
-## 7. Latency Under Load
-
-The most informative benchmark is the **latency-throughput curve**: sweep the arrival rate λ from low to saturation, measuring the latency percentiles at each.
-
-### 7.1 The curve
-
-At low λ, latency is flat and low (no queuing — requests served immediately). As λ rises toward `λ_max` (the capacity, File 04 §18.2), latency stays roughly flat (the engine absorbs load by batching) until near saturation, where it rises sharply (the **capacity cliff**) — queues grow, KV pressure causes preemption thrash, and latency diverges. The curve is roughly flat-then-cliff, not gradual.
-
-### 7.2 Reading goodput off the curve
-
-**Goodput** (§2) is the maximum λ at which the latency percentiles still meet the SLOs. On the curve, draw horizontal lines at the SLO thresholds (P95 TTFT < 2 s, P99 TPOT < 100 ms); the goodput is the λ where the curve crosses the first (binding) SLO line. This is the capacity-planning number: how many requests/sec one replica can serve within SLO, which (with the workload's λ) determines how many replicas you need (§10). A configuration with a higher goodput (the curve crosses the SLO at higher λ) is better, even if its peak throughput is lower.
-
-### 7.3 What shifts the curve
-
-- **More batch capacity** (higher `max_num_seqs`, more KV via quantization) → higher `λ_max`, but possibly higher TPOT (the throughput-latency trade) — net effect on goodput depends on which SLO binds.
-- **Chunked prefill** → lower P99 TTFT/TPOT (no prefill stalls, File 04 §17) → the curve meets the latency SLO at higher λ → higher goodput.
-- **Prefix caching** (warm) → cheaper requests → higher `λ_max` and lower latency → higher goodput for sharing workloads.
-- **Speculative decoding** → more tokens/step → higher decode throughput → higher goodput when decode-bound.
-- **More GPUs (TP/DP)** → higher `λ_max` (capacity) and/or lower latency (TP) → higher goodput.
-
-The tuning goal is to shift the curve so it meets the SLOs at the highest possible λ — maximizing goodput. The latency-throughput curve is the single most useful artifact for capacity planning and tuning validation: it shows the goodput, the cliff, and the effect of each change.
-
----
-
-## 8. Comparing vLLM and SGLang
-
-General observations from published benchmarks (both improve rapidly — always benchmark your workload, File 08 §29, §36):
-
-- **SGLang typically leads 10–30% on prefix-sharing workloads** (multi-turn chat, few-shot, RAG, agents) — RadixAttention's token-granular tree reuse (File 08) captures more sharing than vLLM's block-hash APC.
-- **vLLM is competitive or ahead on workloads without prefix sharing** (independent unique prompts) — RadixAttention's tree overhead is pure cost when there's no reuse (File 08 §19).
-- **SGLang often has lower TTFT variability** (aggressive chunked prefill, the overlap scheduler).
-- **vLLM has broader model support and the larger ecosystem** (File 20) — more models, more quantization methods, more community.
-- **Structured output:** SGLang's XGrammar (File 08 §11) is excellent; vLLM adopted XGrammar as a backend, so both are strong.
-- **MoE/long-context:** SGLang's DP attention and aggressive feature adoption (File 09 §11) suit DeepSeek-style MoE; both support it.
-
-The decisive factor is the **workload's prefix-sharing fraction** (File 08 §36): high sharing → SGLang's edge; independent requests → roughly even, vLLM's ecosystem an advantage. Both have continuous batching, chunked prefill, prefix caching, CUDA graphs, FlashInfer, and the converged architecture (File 09 §22), so they're close on fundamentals. The honest guidance: benchmark both on your actual traffic with realistic cache warming (§6.3); the prefix-sharing fraction will usually decide.
-
-### 8.1 Why "it depends" is the right answer
-
-Benchmark numbers comparing engines are workload-, version-, and config-dependent, and both engines improve monthly. A benchmark showing engine A 20% faster can reverse next release or on a different workload. So rather than memorizing a winner, understand the *mechanisms* (RadixAttention vs APC, the converged architecture) and *measure on your workload*. This is why this database emphasizes mechanisms over benchmark numbers — the numbers churn, the mechanisms (and which workload each suits) endure (File 08 §36, File 17).
-
----
-
-## 9. Multi-GPU Scaling Efficiency
-
-When scaling across GPUs (File 05), measure the **scaling efficiency** to detect communication bottlenecks.
-
-### 9.1 Measuring it
-
-Benchmark throughput at TP=1, 2, 4, 8 and compute `efficiency = (throughput_TP=N / N) / throughput_TP=1`. Ideal is 1.0 (linear); reality is sublinear due to AllReduce overhead (File 05 §2.6).
-
-- **NVLink (NVSwitch node):** ~90%+ efficiency at TP=8 — the small decode AllReduces stay cheap (File 05 §14).
-- **PCIe (no NVLink):** ~60–70% at TP=8 — the AllReduce latency dominates (File 05 §14's worked numbers).
-
-### 9.2 Diagnosing poor scaling
-
-If efficiency is below ~80% at TP=8 with NVLink expected:
-- **Check NVLink is detected/used:** `nvidia-smi topo -m` should show `NV#` links (not `PHB`/`SYS`); NCCL should use NVLink (`NCCL_DEBUG=INFO`).
-- **Check custom all-reduce is on** (File 05 §3.4) — `--disable-custom-all-reduce` off.
-- **Check NCCL isn't falling back** to PCIe/sockets (a common silent degradation, File 05 §27).
-- **Consider lower TP × higher DP** (File 05 §16): if a model fits on 4 GPUs, TP=4×DP=2 often beats TP=8 for throughput (less AllReduce per replica).
-
-### 9.3 The TP vs DP decision, validated by measurement
-
-The latency-headroom-vs-throughput trade (File 05 §16) is settled empirically: benchmark TP=8 vs TP=4×DP=2 on your workload. If TP=4 meets the TPOT SLO, TP=4×DP=2 usually delivers more goodput (it meets latency with margin and scales throughput linearly). If TP=4 violates the SLO, you need TP=8 for latency. The measurement — does the lower TP meet the latency SLO? — decides. This is the multi-GPU instance of the general principle: use the minimum model parallelism that meets latency, scale throughput with DP (File 05 §28).
-
----
-
-## 10. Production Deployment Patterns
-
-Translating tuning into a deployed service (operations in File 19):
-
-### 10.1 High availability
-
-Run ≥2 replicas per model behind a load balancer (nginx/HAProxy/Envoy or the vLLM router). Health checks on `/health` (File 07 §6); the LB routes around unhealthy replicas. Graceful shutdown drains in-flight requests before termination (File 19). Rolling updates: update one replica while others serve (zero downtime). DP replicas provide both throughput and fault tolerance (File 05 §22).
-
-### 10.2 Autoscaling
-
-Kubernetes HPA on GPU utilization, or KEDA on queue depth (`num_requests_waiting` via Prometheus). **Critical caveat:** cold start is slow (model load + graph capture + warmup = minutes for large models, File 07 §19). So autoscaling must be *proactive* — scale on leading indicators (rising queue depth before saturation), pre-warm replicas, or maintain headroom — not reactive (a replica added at saturation isn't ready for minutes, by which time the spike may have caused SLO violations). This multi-minute cold start fundamentally shapes autoscaling policy (File 07 §19, File 19).
-
-### 10.3 Capacity planning
-
-From the goodput (§7.2) and the expected peak λ: `replicas = ceil(peak_λ / goodput_per_replica × safety_factor)`. The safety factor (e.g. 1.3–1.5) accounts for traffic burstiness and the cold-start lag (you need headroom because you can't scale instantly). Monitor `gpu_cache_usage_perc` (File 03 §22) — sustained >90% with preemptions means under-provisioned (scale up). This is the capacity arithmetic: measure goodput per replica, divide peak demand by it, add headroom for bursts and cold-start lag.
-
-### 10.4 Memory and OOM safety
-
-Monitor KV cache utilization; alert at >90% to trigger scaling before OOM (which is catastrophic — kills all in-flight requests, File 03 §17.1). Leave a `--gpu-memory-utilization` margin (0.9, not 0.97) for unexpected long sequences (§4.3). Set `--max-model-len` to bound per-request KV. The goal: never OOM in production; always have headroom and scale before the cliff.
-
----
-
-## 11. Profiling and Debugging
-
-When performance is below expectation, a systematic diagnostic workflow (kernel profiling in File 10 §12):
-
-### 11.1 The top-down workflow
-
-1. **Check the metrics** (File 07 §6): is the problem latency (which percentile? TTFT or TPOT?) or throughput/capacity (growing queue)?
-2. **Map to the layer** (File 09 §44): is the GPU idling between steps (architecture — scheduling overhead, check with nsys, File 10 §12.1)? Is a kernel slow (kernel layer — check with ncu's roofline, File 10 §12.2)? Is work being recomputed (algorithm — low prefix-cache hit rate)?
-3. **Apply the matching fix and re-measure.**
-
-### 11.2 Specific diagnostics
-
-- **High P99 TPOT, fine P50:** prefill stalls (File 04 §32) — enable/tune chunked prefill.
-- **Throughput collapse past a load threshold:** capacity cliff (File 04 §18) — preemption thrash; reduce `max_num_seqs` or add capacity. Check `gpu_cache_usage_perc` (pinned ~100% + preemptions = over-admission).
-- **Low decode throughput, GPU "busy":** memory-bound decode (File 02 §FAQ) — `nvidia-smi` GPU-util shows kernels running but tensor cores idle; raise batch or reduce bytes (quantization).
-- **Low decode throughput, GPU idling between steps:** scheduler/launch overhead — ensure V1/overlap scheduler and CUDA graphs are active (File 04 §35, File 10 §15.2).
-- **Poor multi-GPU scaling:** §9.2 (NVLink, NCCL, custom all-reduce).
-- **Low prefix-cache hit rate on a sharing workload:** KV pool too small (§5.1) or prefixes scattered across replicas (prefix-aware routing, File 08 §35).
-- **Slow memory leak:** aborted requests not freeing KV (File 04 §28) — check disconnect handling.
-
-### 11.3 Tools
-
-- **Engine metrics** (`/metrics`, Prometheus + Grafana): the first place to look — queue depth, KV utilization, latency histograms, preemptions, hit rate.
-- **nsys:** system timeline — GPU idle gaps, communication, CPU bottlenecks (File 10 §12.1).
-- **ncu:** kernel roofline — which kernel is slow and why (File 10 §12.2).
-- **`nvidia-smi -l 1` / `nvitop`:** live GPU memory/util — spot leaks (stable after warmup) and utilization.
-- **Engine debug flags:** vLLM `VLLM_LOG_LEVEL=DEBUG`, SGLang `--log-level debug` — scheduler decisions, per-request stats, prefix-cache hits.
-- **`torch.cuda.memory_summary()`:** detailed memory breakdown for OOM debugging.
-
-### 11.4 Deadlock and thrash
-
-A scheduler "deadlock" (latency spikes + GPU util dropping) usually means all KV is held by running requests that can't progress — over-admission (File 04 §32). Resolution: reduce `max_num_seqs`, add GPUs, or use priority scheduling with preemption. The watermark (File 03 §30) prevents true allocation deadlock, but over-admission causes thrash that looks like a stall. The signature is `gpu_cache_usage_perc` near 100% with high preemption rate — the cure is admission control (cap concurrency below the memory limit, File 04 §27).
-
----
-
-## 12. A Tuning Playbook
-
-A step-by-step procedure to tune a deployment for a workload and SLO, synthesizing the file:
-
-1. **Characterize the workload:** measure the prompt/output length distributions, the arrival rate (peak λ), the prefix-sharing fraction, and the SLOs (P95 TTFT, P99 TPOT). This determines everything downstream.
-2. **Choose the model precision:** by the binding constraint — memory/fit → W4A16 (AWQ/GPTQ) or FP8 weights; prefill compute on H100 → FP8 W8A8; long-context KV → add FP8 KV (File 06 §12).
-3. **Choose the parallelism:** minimum TP to fit + meet latency, then DP for throughput/HA (File 05 §16, §9). Validate scaling efficiency (§9.1).
-4. **Compute the memory-bound concurrency** from the context distribution and KV-per-token (File 03 §17), and set `--max-num-seqs` below it with margin (File 04 §27).
-5. **Set `--gpu-memory-utilization`** to the safe maximum (profile; 0.9 default, margin for long sequences).
-6. **Enable chunked prefill** (and tune the chunk via `max_num_batched_tokens`) so the per-step time meets the TPOT SLO (File 04 §17.3).
-7. **Ensure the fast path:** FlashInfer backend, CUDA graphs on, prefix caching on (for sharing workloads), V1/overlap scheduler.
-8. **Benchmark the latency-throughput curve** (§7) with realistic traffic and warmed cache; read off the goodput (the λ meeting the SLOs).
-9. **Iterate:** if goodput is below target, diagnose (§11) — is it latency (which term? File 04 §39) or capacity? — and apply the matching lever (chunked prefill for stalls, more batch/KV for capacity, speculative decoding for decode-bound, more GPUs for both).
-10. **Size the fleet:** `replicas = peak_λ / goodput_per_replica × safety_factor` (§10.3), with proactive autoscaling for the cold-start lag.
-11. **Set up monitoring:** alert on `gpu_cache_usage_perc`, queue depth, latency percentiles, preemptions — to catch the capacity cliff before it causes SLO violations.
-
-This playbook turns the mechanisms of Files 03–10 into a repeatable tuning process: characterize → choose precision/parallelism → size memory/concurrency → enable fast-path features → benchmark goodput → iterate → size the fleet → monitor. Each step rests on a mechanism covered earlier, and the whole is driven by measurement (the latency-throughput curve and the metrics) rather than guesswork.
-
----
-
-## 13. Worked Tuning Example 1: High-QPS Chat
-
-**Workload:** chatbot, mean prompt 300 tokens (with a shared 200-token system prompt), mean output 250 tokens, peak 50 req/s, SLO P95 TTFT < 1 s, P99 TPOT < 50 ms. Model: LLaMA-3 70B. Hardware: 8×H100.
-
-**Tuning:**
-1. **Precision:** FP8 weights (70 GB → fits with room for KV on fewer GPUs; ~1.8× BF16 throughput, File 06 §12).
-2. **Parallelism:** FP8 70B is 70 GB; at TP=2 that's 35 GB/GPU, leaving ~37 GB/GPU for KV. Benchmark TP=2 vs TP=4: if TP=2 meets P99 TPOT < 50 ms, use TP=2 × DP=4 (8 GPUs, 4 replicas) for max throughput/HA; if not, TP=4 × DP=2. Suppose TP=4 is needed for the TPOT SLO → TP=4 × DP=2.
-3. **Concurrency:** at ~550-token average context, KV/token (FP8 KV, GQA-8, TP=4) ≈ 40 KB; with ~40 GB KV/GPU → ~1M tokens → ~1800 sequences' worth, but cap `--max-num-seqs` ~256 (above which scheduling/batch overhead grows) — concurrency-bound, fine.
-4. **Prefix caching ON:** the 200-token system prompt is shared by all → cached once. With prefix-aware routing (File 08 §35) directing to the same replica, hit rate is high → prefill drops from 300 to ~100 tokens/request (File 03 §31).
-5. **Chunked prefill ON:** prompts are short (300 tokens), so prefill stalls are minor, but enable it for the occasional long prompt; chunk ~512.
-6. **Fast path:** FlashInfer, CUDA graphs, V1/overlap scheduler.
-
-**Result:** benchmark the latency-throughput curve; suppose goodput is ~15 req/s/replica within SLO → 2 replicas serve 30 req/s, short of 50. Add replicas: `ceil(50 / 15 × 1.3) = 5` replicas → TP=4 × DP=5 (20 GPUs). Or, if TP=2 had met the SLO, more replicas per GPU-count would be cheaper. The chat workload benefits most from **prefix caching** (shared system prompt) and **moderate TP** (latency) — the levers that matter here.
-
----
-
-## 14. Worked Tuning Example 2: Document Summarization
-
-**Workload:** summarize long documents — mean prompt 8,000 tokens, mean output 200 tokens, peak 10 req/s, SLO P95 TTFT < 5 s (users tolerate longer for long docs), P99 TPOT < 100 ms. Model: LLaMA-3 70B. Hardware: H100s.
-
-**Tuning:**
-1. **This is prefill-heavy** (8000-token prompts, short outputs) — the opposite balance from chat. Prefill dominates compute (File 01 §3).
-2. **Precision:** FP8 W8A8 — benefits *prefill* compute (2× tensor-core throughput, File 06 §12), which is the bottleneck here.
-3. **Parallelism:** prefill is compute-bound, so TP helps (parallel prefill compute); the long prompts also need KV memory. TP=4 or 8. Disaggregation could help (prefill-heavy → more prefill capacity, File 05 §30) but adds complexity.
-4. **Chunked prefill ESSENTIAL:** the 8,000-token prefills would each monopolize a step and spike TPOT for any concurrent decode (File 04 §7). Chunk to ~2048 (larger chunks OK here since prefill throughput matters and the TTFT SLO is loose). This keeps decode interleaving while processing the long prompts.
-5. **`--max-num-batched-tokens`:** larger (e.g. 8192) since prefill throughput matters and the TTFT SLO is loose — bigger chunks process the long prompts faster.
-6. **Concurrency:** at 8,000-token context, KV/token (FP8 KV) ≈ 40 KB → 8000 × 40 KB = 320 MB/request; KV-bound concurrency is low (~125 requests at 40 GB) — set `--max-num-seqs` accordingly (memory-bound, File 04 §27), lower than chat.
-7. **Prefix caching:** documents are usually unique (low sharing) unless the same document is summarized repeatedly — modest benefit; the system prompt (instructions) is shared.
-
-**Result:** the summarization workload is **prefill-bound and KV-memory-bound** (long contexts) — the levers are FP8 W8A8 (prefill compute), chunked prefill (latency), larger chunks (prefill throughput), and lower concurrency (long-context memory). Goodput is limited by prefill compute and KV memory, not decode — a completely different tuning profile from chat, illustrating why the workload characterization (§12 step 1) drives everything.
-
----
-
-## 15. Worked Tuning Example 3: Reasoning Model (Long CoT)
-
-**Workload:** a reasoning model (o1/R1-style, File 15 §long CoT) — short prompts (~100 tokens), very long outputs (mean 4,000 tokens, some 10,000+), peak 20 req/s, SLO P99 TPOT < 80 ms (the long outputs make TPOT critical — at 4000 tokens, 80 ms/token = 320 s E2E, so TPOT directly sets the user wait). Model: 70B-class. Hardware: H100s.
-
-**Tuning:**
-1. **This is decode-heavy** (long outputs) — TPOT and decode throughput dominate (File 15 §long CoT).
-2. **Speculative decoding HIGH-VALUE:** decode is the bottleneck, and speculative decoding (File 12) amortizes weight reads across multiple tokens — directly improving TPOT and decode throughput. Use a 7B draft (or EAGLE/MTP heads) → ~2× decode speedup if acceptance is good. This is the single most impactful lever for reasoning workloads.
-3. **Precision:** FP8 weights (faster decode — less weight to read, File 06 §12). FP8 KV too — the long outputs grow KV (4000 tokens × KV/token), so FP8 KV doubles concurrency (File 13).
-4. **KV memory grows during the request:** a 10,000-token reasoning chain is ~400 MB KV (FP8). Concurrency is KV-bound and *grows* per request as it generates — set `--max-num-seqs` for the *peak* per-request KV (the long tail), or risk OOM/preemption mid-generation. This is the reasoning-specific challenge: KV grows large within a single request (File 15 §long CoT).
-5. **Parallelism:** TP for the model + decode latency; DP for throughput. The long outputs mean each request occupies a decode slot for a long time, so concurrency turnover is slow — provision for the sustained concurrent count.
-6. **Chunked prefill:** prompts are short, so minor; but the long *decodes* are the load.
-
-**Result:** the reasoning workload is **decode-bound with growing KV** — the levers are speculative decoding (the big win for decode), FP8 (faster decode, more KV), and KV-aware concurrency sizing (long outputs grow KV, risking OOM). Goodput is set by decode throughput (helped most by speculation) and KV capacity (helped by FP8 KV). Again, a distinct profile — reasoning, summarization, and chat each tune differently because their prefill/decode/KV balances differ, which is the central lesson: **there is no universal configuration; tune to the workload's measured profile.**
-
----
-
-## 16. Cost Optimization and $/Token
-
-The ultimate metric is **$/token** (or $/1M tokens) — the cost-relevant figure for any production deployment (File 20 §economics).
-
-### 16.1 Computing it
-
-```
-$/1M tokens = (GPU_hourly_cost × num_GPUs) / (output_tokens_per_hour) × 1e6
-            = (GPU_hourly_cost × num_GPUs) / (throughput_tokens_per_sec × 3600) × 1e6
-```
-
-Worked: 8×H100 at ~$2/GPU-hr (cloud), serving 8,000 output tokens/sec → `(2 × 8) / (8000 × 3600) × 1e6 = $16 / 28.8M × 1e6 ≈ $0.56/1M tokens` of compute cost. Commercial APIs mark this up 5–15× (File 20 §economics). The goal of tuning is to *minimize* $/token while meeting SLOs — i.e. maximize SLO-meeting throughput per GPU-dollar (goodput per GPU, §2).
-
-### 16.2 The cost levers
-
-- **Quantization (W4A16/FP8):** 1.5–2× throughput → ~30–50% cost reduction (File 06 §12). The biggest single lever for memory-bound decode.
-- **Speculative decoding:** ~2× decode throughput with no quality loss (lossless, File 12) → ~50% cost reduction for decode-bound workloads — "free" speedup.
-- **Batching (continuous batching, larger batches):** maximizes GPU utilization → more tokens/GPU → lower $/token (the foundational lever, File 04 §3).
-- **Prefix caching:** for sharing workloads, slashes redundant prefill → more effective capacity per GPU → lower cost (File 08 §23).
-- **Right-sizing parallelism:** minimum TP (less AllReduce overhead, higher efficiency) × DP → more goodput per GPU (File 05 §16).
-- **Disaggregation + heterogeneous hardware:** prefill on expensive compute GPUs, decode on cheaper high-bandwidth GPUs → 2–3× cost reduction at scale (File 05 §36, File 15).
-- **Higher GPU utilization target:** 70–85% (higher → SLO violations; lower → wasted cost, File 19). The sweet spot maximizes goodput per GPU without breaching latency.
-
-Each lever's value depends on the workload (speculation helps decode-bound; prefix caching helps sharing; quantization helps memory-bound) — the worked examples (§§13–15) show which dominate for each. Stacking the applicable levers (e.g. FP8 + speculation + prefix caching + right-sized parallelism for a reasoning chat workload) compounds the cost reduction. $/token is the scoreboard; the levers are how you move it.
-
----
-
-## 17. Speculative Decoding Tuning
-
-Speculative decoding (File 12) is a high-value but nuanced lever, worth detailed tuning treatment.
-
-### 17.1 The speedup model (recap)
-
-`speedup ≈ E[accepted tokens + 1] / (1 + K·draft_cost_ratio)` (File 02 §9.2, File 12). Higher acceptance rate `β` and more speculative tokens `K` raise the numerator; a cheaper draft (lower cost ratio) keeps the denominator low.
-
-### 17.2 The knobs
-
-- **Draft model choice:** must share the target's vocabulary; ~10× smaller (7B draft for 70B target). Same-family drafts (LLaMA draft for LLaMA target) have higher acceptance. EAGLE/MTP (feature/built-in drafts, File 12) often beat separate drafts on acceptance.
-- **`K` (num_speculative_tokens):** more proposed tokens = more potential speedup, but acceptance decays with depth (later tokens less likely to match), and verification cost grows. Typical sweet spot K=3–5. Tune by measuring acceptance at each K.
-- **Draft temperature:** draft greedy (T=0) maximizes acceptance (the draft commits to its best guess, most likely to match the target); the target uses the user's temperature for the final accepted-token distribution.
-
-### 17.3 When it helps and when it doesn't
-
-Speculative decoding helps when **decode is the bottleneck and the target has spare compute to verify** — i.e. low-to-moderate batch (the target's verification of K+1 tokens is cheap relative to its idle compute) and long outputs (decode-bound, §15). It helps *less* at high batch (the target is already compute-saturated by the batch, no spare for verification — File 12) and not at all for prefill-bound workloads (§14). So measure: at your operating batch size, does the target have spare compute? If yes (decode-bound, moderate batch), speculation is a big win; if no (compute-saturated high batch), it may not help. The acceptance rate (measured per workload — ~60–70% chat, ~80% code) and the batch regime determine the benefit. This is why speculation is the headline lever for reasoning/chat (decode-bound, §15, §13) and irrelevant for summarization (prefill-bound, §14).
-
----
-
-## 18. KV Cache Offloading and Long-Context Tuning
-
-For long-context workloads (File 13), KV memory is the binding constraint, with specific tuning levers:
-
-- **FP8 KV cache** (`--kv-cache-dtype fp8_e5m2`): halves KV memory → doubles KV-bound concurrency, <0.5% quality impact (File 02 §7, File 13). The first lever for long context.
-- **GQA/MLA models:** choosing a model with GQA (8× KV reduction) or MLA (DeepSeek, ~64×) over MHA is a model-selection lever that hugely affects long-context serving (File 02 §26).
-- **KV offloading to CPU** (vLLM swap, File 03 §8): a relief valve for transient pressure, but PCIe-bandwidth-limited — fine occasionally, catastrophic if frequent (thrash). Tune `--swap-space`; prefer recompute preemption for short sequences (File 03 §9).
-- **Sliding window / attention sinks** (File 02 §2.5, §29; File 13): for streaming, bounds KV to a window + sinks — enables unbounded streaming at fixed memory.
-- **`--max-model-len`:** bound the context to what you'll actually serve — over-setting reserves block-table capacity and risks OOM on a max-length request (File 03 §22).
-
-Long-context tuning is fundamentally about fitting the KV (reduce per-token bytes via FP8/GQA/MLA, bound the length, offload transiently) — the memory-bound regime where the levers all target KV size (File 13).
-
----
-
-## 19. Regression Detection and Safe Rollout
-
-Performance tuning is ongoing — models, engine versions, and traffic change — so detecting regressions and rolling out safely matters (File 19 §versioning):
-
-- **Continuous benchmarking:** run the latency-throughput benchmark (§7) on each engine-version upgrade or config change, comparing goodput against the baseline. An engine upgrade can regress (or improve) performance; measure, don't assume.
-- **Canary deployment:** route a small fraction (5%) of traffic to the new version/config, monitor latency and error rates, and roll forward only if metrics hold (File 19). Catches regressions on real traffic before full rollout.
-- **Shadow mode:** send the same requests to old and new versions, compare outputs (for correctness, e.g. after a quantization change) and latency, without affecting users (File 19).
-- **A/B testing:** for tuning changes (e.g. chunked-prefill chunk size), split traffic and compare the latency percentiles and goodput statistically.
-- **Regression alerts:** track the latency percentiles and throughput over time; alert on degradation (a sudden P99 TPOT rise after a deploy signals a regression).
-
-The discipline: every change (engine version, config, model, quantization) is validated by measurement against a baseline, rolled out via canary/shadow, and monitored for regression. This prevents the common failure of a "performance improvement" config change silently regressing the tail latency or a quantization change degrading quality (File 06 §12's "always validate"). Tuning isn't a one-time activity but a continuous measure-validate-rollout loop.
-
----
-
-## 20. A Worked Latency-Throughput Curve
-
-Make §7 concrete with numbers for a hypothetical LLaMA-3 70B (TP=4) chat deployment, SLOs P95 TTFT < 1 s, P99 TPOT < 50 ms. Sweep the Poisson arrival rate λ:
-
-| λ (req/s) | running batch | P50 TPOT | P99 TPOT | P95 TTFT | KV util | preemptions |
-|---|---|---|---|---|---|---|
-| 2 | ~6 | 18 ms | 22 ms | 0.2 s | 15% | 0 |
-| 5 | ~15 | 22 ms | 28 ms | 0.3 s | 35% | 0 |
-| 8 | ~28 | 30 ms | 42 ms | 0.5 s | 60% | 0 |
-| 10 | ~40 | 38 ms | 52 ms | 0.8 s | 80% | rare |
-| 11 | ~50 | 45 ms | 70 ms | 1.4 s | 92% | frequent |
-| 12 | thrash | 60 ms+ | 150 ms+ | 4 s+ | ~100% | heavy |
-
-**Reading it:** latency is flat-and-low up to λ≈8, rises through λ≈10, and falls off the cliff at λ≈11–12 (KV saturates ~90%+, preemption thrash begins, latency diverges). The **goodput** is where the binding SLO is crossed: P99 TPOT < 50 ms is crossed between λ=10 (52 ms — just over) and λ=8 (42 ms — under), and P95 TTFT < 1 s is crossed near λ=10–11. So goodput ≈ **8–9 req/s** (the highest λ where *both* SLOs hold). Note that raw throughput keeps rising past goodput (more tokens/sec at λ=11 than λ=8) but those requests violate the SLO — goodput, not peak throughput, is the usable capacity. This single table is the deliverable of a latency-under-load benchmark: it gives the goodput (for fleet sizing, §10.3), shows the cliff (where to alert, §11.4), and would show the effect of any tuning change (re-run with the change, compare the goodput).
-
-### 20.1 The effect of a tuning change on the curve
-
-Suppose you enable speculative decoding (decode-bound chat, §17.3). The decode step effectively produces ~1.8× tokens, so at each λ the running batch clears faster → lower TPOT at a given λ → the P99 TPOT < 50 ms line is crossed at higher λ → goodput rises (say to ~12 req/s). Re-running the curve quantifies this: the table shifts right (each λ now has lower latency), and the goodput (the SLO crossing) moves to higher λ. This is how every tuning change is validated — re-measure the curve, compare the goodput. A change that raises goodput is good; one that raises peak throughput but not goodput (or worsens the tail) is not.
-
----
-
-## 21. How Batch Size Shapes the Curve
-
-The batch size (set by `max_num_seqs` and the natural load) is the master throughput-latency dial (File 01 §11), and understanding its effect explains the curve's shape.
-
-At a given load, the running batch size emerges from the arrival rate and the service rate. As batch grows (higher load or higher `max_num_seqs`):
-- **Decode throughput rises** nearly linearly (the weight read is amortized across more sequences, File 02 §15.2) — until the ridge point (compute-bound) or KV limit.
-- **TPOT rises** slowly at first (adding sequences is "free" in the memory-bound regime, File 01 §2.2) then faster as the batch competes for bandwidth/compute.
-- **TTFT rises** as new requests queue behind the larger running batch.
-
-So the curve's flat region (low λ) is where the batch is small and adding load is nearly free; the rise (moderate λ) is where the batch grows and latency climbs; the cliff (high λ) is where KV saturates and preemption thrash sets in. Setting `max_num_seqs` *caps* the batch: too low caps throughput (under-batching, leaving goodput on the table); too high admits batches that violate TPOT or thrash KV (File 04 §27). The optimal `max_num_seqs` is the batch size where the marginal sequence still meets the TPOT SLO and KV has margin — found by the sweep (§20). This is why `max_num_seqs` and the batch it permits are the central tuning dial: they directly position you on the throughput-latency curve.
-
----
-
-## 22. Workload Characterization Methodology
-
-Everything starts with characterizing the workload (§12 step 1), which deserves a methodology:
-
-1. **Length distributions:** collect (or estimate) the prompt-length and output-length distributions — not just means but the *tail* (P95, P99), since the tail drives KV peaks and scheduling stress. Histograms from production logs or representative traces.
-2. **Arrival pattern:** the request rate over time — mean, peak, burstiness. Peak λ drives capacity; burstiness drives the safety margin (§10.3).
-3. **Prefix-sharing fraction:** how much of the prompts is shared (system prompts, few-shot, common documents)? This determines prefix-caching value and the SGLang-vs-vLLM choice (§8). Measure by analyzing prompt overlap in traces.
-4. **Prefill/decode balance:** mean output/prompt ratio — chat ~1:1, summarization prefill-heavy, reasoning decode-heavy (§§13–15). Determines which levers matter (speculation for decode-heavy, FP8 W8A8 for prefill-heavy).
-5. **SLOs:** the latency targets (P95 TTFT, P99 TPOT) and any throughput/cost targets — from product requirements.
-6. **Quality bar:** the acceptable quality (for quantization validation, File 06 §12) — what task accuracy must be preserved.
-
-This characterization is the input to the tuning playbook (§12) — every downstream decision (precision, parallelism, concurrency, chunked prefill, speculation, prefix caching) follows from it. Skipping it ("just use the defaults") is why deployments are often badly mistuned: the defaults suit a generic short-context chat workload and are wrong for long-context, prefill-heavy, decode-heavy, or sharing-heavy workloads (§§13–15). The discipline: characterize first, then tune to the characterization, then validate by benchmark. Production traces (real prompt/output lengths, arrival patterns, prefixes) are the gold standard; representative public datasets (ShareGPT for chat, §6.1) are a fallback when traces aren't available.
-
----
-
-## 23. The Capacity Cliff, Quantified
-
-The capacity cliff (§7.1, File 04 §18) deserves quantification because it's the most dangerous operating region. Below `λ_max` (the sustainable rate), the system is stable — queues are bounded, latency flat. Above it, the waiting queue grows without bound (arrivals exceed service), and three things compound:
-
-1. **Queue wait grows** — new requests wait longer (TTFT rises).
-2. **KV saturates** — the running batch fills the pool; new admissions trigger preemption.
-3. **Preemption thrash** — preempted requests swap/recompute (wasted work, File 04 §9.3), reducing effective service rate, which makes the queue grow faster — a vicious cycle.
-
-The cliff is *sharp* because the throughput is roughly flat up to the limit (the memory-bound batch is efficient) and then collapses (thrash overhead). This is why the curve (§20) shows flat-then-cliff, not gradual degradation. Operationally: you must keep `λ < λ_max` with margin (the goodput is below `λ_max`, since the SLO is crossed before the cliff). The defenses (File 04 §18.3): **admission control / load shedding** (return 503 when at capacity, rather than queuing into the cliff), and **horizontal scaling** (add replicas to raise aggregate `λ_max`). Crucially, *no scheduling policy saves you past `λ_max`* — the work exceeds capacity, and the only fixes are shed load or add capacity (File 04 §18.3). Monitoring must alert *before* the cliff — `gpu_cache_usage_perc` > 90% and rising preemptions are the leading indicators (§11.2) — so you scale or shed before latency diverges. The cliff is why capacity planning (§10.3) sizes for peak with margin: operating near the cliff is operating one traffic spike away from a latency catastrophe.
-
----
-
-## 24. A Profiling Worked Example
-
-Walk through diagnosing a slow decode with the tools (File 10 §12). Symptom: decode throughput is ~60% of the roofline estimate (§3.2 says min step time 140 ms, but measured is ~230 ms).
-
-1. **nsys timeline:** capture a few steps. Observe the GPU timeline — is it busy the whole step, or are there gaps? Suppose you see ~40 ms of gap between steps (GPU idle) plus the kernels taking ~190 ms. The 40 ms gap points to *architecture* overhead (scheduling not overlapped — File 09 §10) or launch overhead.
-2. **Check CUDA graphs:** is the decode using a captured graph, or eager? If eager (e.g. batch exceeded `cuda-graph-max-bs`, File 09 §16), the ~190 ms includes launch overhead for ~900 kernels (~4.5 ms, File 10 §26) plus the gap. Enable/extend graph capture → the gap and launch overhead shrink.
-3. **ncu on the attention kernel:** if the kernels themselves are slow (not just overhead), profile the attention kernel. Check its roofline position: is it near the bandwidth roofline (memory-bound, optimal) or below (inefficient)? Check global load efficiency (coalescing, File 10 §30) — if low, the paged access is scattered (File 03 §16.5); consider FlashInfer (better coalescing) if not already used.
-4. **Check the backend:** is FlashInfer active, or the slower native paged kernel (File 03 §16.4)? Switching to FlashInfer can be the 1.5–2× difference.
-5. **Re-measure:** after enabling CUDA graphs (gap → ~0) and FlashInfer (kernels faster), the step drops toward the 140 ms roofline. If it's now ~150 ms → 93% of roofline (§3.2), the decode is optimized.
-
-This top-down workflow (nsys for gaps/overhead → check graphs/backend → ncu for kernel efficiency → re-measure) is how you close the gap to the roofline. The key is the roofline gives a *target* (140 ms), and the tools localize *where* the gap is (overhead vs kernel), directing the fix (graphs/backend vs kernel tuning). Without the roofline target, you wouldn't know 230 ms is slow; without the tools, you wouldn't know why.
-
----
-
-## 25. Benchmark Tools in Practice
-
-The engines provide benchmark suites for the methodology (§6):
-
-- **vLLM:** `python benchmarks/benchmark_serving.py --model <model> --dataset-name sharegpt --request-rate <λ>` runs a latency-under-load benchmark at a controlled arrival rate, reporting TTFT/TPOT/E2E percentiles and throughput. `benchmark_throughput.py` measures peak throughput (all requests at once). `benchmark_latency.py` for single-request latency.
-- **SGLang:** `python -m sglang.bench_serving --backend sglang --dataset-name sharegpt --request-rate <λ>` — the equivalent, reporting the same metrics. `--profile` enables torch.profiler during the benchmark.
-- **Common options:** `--num-prompts` (how many), `--request-rate` (λ, or "inf" for peak throughput), dataset selection (ShareGPT, random, custom), input/output length controls.
-
-The workflow: pick the dataset matching your workload (§6.1), sweep `--request-rate` from low to saturation, collect the latency percentiles at each, plot the latency-throughput curve (§20), read off the goodput. For cross-engine comparison (§8), run the *same* dataset and rates against both (with warmed cache, §6.3). For tuning validation, run before and after a config change and compare the curves/goodput. These tools, used with realistic datasets and a load sweep, produce the latency-throughput curve that drives capacity planning and tuning — they're the practical instrument behind the methodology.
-
----
-
-## 26. Prefix Caching's Goodput Impact, Worked
-
-Quantify prefix caching's (File 08, File 03 §6) effect on goodput for a sharing workload. Chat with a 2,000-token shared system prompt, 50-token user queries, 200-token outputs:
-
-- **Without prefix caching:** each request prefills 2,050 tokens. Prefill is a large per-request cost; at the engine's prefill throughput, this limits how many requests/sec can be admitted (prefill competes with decode for the token budget, File 04 §6.3).
-- **With prefix caching (warm, 95% hit):** each request prefills only ~150 tokens (50 query + 5% of the 2,000 prompt, File 03 §31) — a ~14× prefill reduction. This frees the token budget for more decode and more admissions → higher `λ_max` and lower TTFT (cache-warm requests start fast).
-
-The goodput impact: the prefill reduction directly raises the sustainable request rate (less prefill work per request → more requests served) and lowers TTFT (cache-warm prefill is fast). On the latency-throughput curve (§20), prefix caching shifts the curve right (higher goodput) and down (lower TTFT) for sharing workloads. The magnitude depends on the sharing fraction and hit rate — for this heavily-shared workload, goodput could rise 2–3×. This is why prefix caching is the dominant lever for sharing workloads (§8, §13) and why the cache-warm benchmark (§6.3) is essential — a cold-cache benchmark would miss this entire effect, badly underestimating production goodput for sharing workloads. Conversely, for non-sharing workloads (unique prompts), prefix caching does nothing (no hits) — the workload characterization (§22) tells you whether to expect this lever to matter.
-
----
-
-## 27. Common Tuning Anti-Patterns
-
-Mistakes that recur, as a checklist of what *not* to do:
-
-- **Using defaults blindly:** the defaults suit generic short-context chat; long-context, prefill-heavy, decode-heavy, and sharing workloads need different tuning (§§13–15, §22).
-- **Maximizing throughput instead of goodput:** huge batches raise throughput but violate TPOT — those requests are failures (§2). Tune for goodput.
-- **Reporting/optimizing means, not percentiles:** the tail (P99) is where SLOs are defined and where scheduling problems show (§1.5, File 04 §39.1).
-- **Cold-cache benchmarks for sharing workloads:** underestimates goodput by missing prefix caching (§6.3, §26).
-- **Over-setting `--gpu-memory-utilization`:** risks OOM (catastrophic) for marginal capacity gain (§4.3, File 03 §17.1).
-- **Over-setting `--max-num-seqs` for long context:** admits more than KV supports → preemption thrash → throughput collapse (§21, File 04 §27).
-- **TP across nodes:** the frequent AllReduces over slow inter-node links tank efficiency (File 05 §27).
-- **Quantizing without quality validation:** quantization error is data-dependent; a throughput win can hide a tail-quality regression (File 06 §12).
-- **Reactive autoscaling:** scaling at saturation, when cold start is minutes — too late (§10.2, File 07 §19).
-- **Micro-optimizing a non-bottleneck kernel:** profile top-down first (§24, File 10 §12) — optimize the actual bottleneck, not a familiar-but-irrelevant kernel.
-- **Ignoring the workload's prefill/decode balance:** applying decode levers (speculation) to a prefill-bound workload (or vice versa) wastes effort (§17.3, §§13–15).
-
-Each anti-pattern is the inverse of a principle in this file; avoiding them is most of good tuning. The meta-anti-pattern is *tuning by folklore* (copying someone else's flags) rather than *tuning by measurement* (characterize, benchmark the curve, diagnose the bottleneck, apply the matching lever, re-measure) — the latter is the discipline this file teaches.
-
----
-
-## 28. The Metrics to Monitor (Reference)
-
-The Prometheus metrics (File 07 §6) that drive production monitoring and tuning, with what each tells you:
-
-- **`vllm:time_to_first_token_seconds`** (histogram): TTFT percentiles — the streaming-start SLO. Rising P95 → queue wait (capacity) or prefill cost.
-- **`vllm:time_per_output_token_seconds`** (histogram): TPOT percentiles — the streaming-speed SLO. Rising P99 → batch too large, prefill stalls, or long context.
-- **`vllm:e2e_request_latency_seconds`** (histogram): end-to-end — the total wait.
-- **`vllm:num_requests_running` / `_waiting` / `_swapped`:** the scheduler state (File 04 §23). Growing `waiting` → approaching/exceeding `λ_max` (the cliff, §23).
-- **`vllm:gpu_cache_usage_perc`:** KV pool occupancy (File 03 §22) — the capacity gauge. Sustained >90% + preemptions = over-admission/under-provisioning. The single most important alert.
-- **`vllm:num_preemptions`:** preemption rate (File 04 §9.3) — the thrash indicator.
-- **`vllm:prefix_cache_hit_rate`** (or equivalent): prefix-cache effectiveness (File 03 §31, File 08 §31) — for sharing workloads, the key efficiency metric.
-- **Throughput counters:** prompt and generation tokens/sec, requests/sec.
-
-The alerting strategy: alert on `gpu_cache_usage_perc > 90%` (approaching the cliff) and rising preemptions (thrash) — these are *leading* indicators that let you scale or shed *before* latency diverges (§23). Alert on the latency percentiles breaching the SLOs (the symptom). Dashboard the queue depth and KV utilization for capacity visibility. SGLang exposes analogous metrics. These metrics are the production instrument — the latency-throughput curve (§20) is the benchmark-time artifact, and these metrics are its runtime counterpart, showing where on the curve you're currently operating and whether you're approaching the cliff.
-
----
-
-## 29. Batch Size, Utilization, and Cost: The Core Trade-off Restated
-
-The central tuning trade-off, restated with the cost lens (§16): GPU utilization target should be **70–85%**. Below 70%, you're paying for idle GPU (high $/token — under-batched, leaving goodput unused). Above 85%, you're operating near the cliff (§23) — one spike from SLO violations, and the marginal requests likely violate latency anyway (low *good*put despite high utilization). The 70–85% band is where goodput per GPU-dollar is maximized: the GPU is busy enough to be cost-efficient but with enough headroom to absorb bursts and meet latency. This is why "maximize GPU utilization" is wrong as a literal goal (it pushes past the cliff); the goal is the *utilization that maximizes goodput per dollar*, which is the 70–85% band, found by the latency-throughput sweep (the utilization at the goodput point). Capacity planning (§10.3) provisions replicas so that *peak* load lands in this band — not at 100% (cliff) nor at 30% (waste). The interplay of batch size (the dial, §21), utilization (the operating point), goodput (the SLO-meeting rate, §2), and $/token (the scoreboard, §16) is the heart of production tuning: dial the batch (via `max_num_seqs` and load) to the utilization that maximizes goodput per dollar, size the fleet so peak load lands there, and monitor to stay off the cliff.
-
----
-
-## 30. Key Takeaways
-
-1. **Measure the right metrics:** TTFT (streaming start), TPOT (streaming speed), E2E, throughput, and especially **goodput** (the SLO-meeting rate, §2) — at percentiles, not means (§1.5).
-2. **The roofline** (§3) tells you the regime (compute/memory-bound) and the gap to optimal, directing the fix — compute the theoretical min step time and compare to measured.
-3. **The latency-throughput curve** (§7, §20) is the central artifact: sweep load, read off goodput, see the cliff, validate every tuning change against it.
-4. **Tune to the workload** (§22, §§13–15): chat (prefix caching, moderate TP), summarization (FP8 W8A8, chunked prefill, prefill-bound), reasoning (speculation, FP8 KV, decode-bound) — no universal config.
-5. **The levers** (§4–5, §16): quantization (memory-bound), speculation (decode-bound), chunked prefill (latency/stalls), prefix caching (sharing), parallelism (fit/latency/throughput), batch size (the master dial). Apply the ones the workload's profile makes relevant.
-6. **Goodput per GPU-dollar** is the objective (§16, §29) — maximize SLO-meeting throughput per GPU, operating at 70–85% utilization (off the cliff).
-7. **Capacity planning** (§10.3): size replicas for peak goodput with margin for bursts and cold-start lag; autoscale proactively; alert on leading indicators (`gpu_cache_usage_perc`, preemptions) before the cliff (§23, §28).
-8. **Validate every change** by re-benchmarking the curve, roll out via canary/shadow, monitor for regression (§19) — tuning is a continuous measure-validate loop, not a one-time setting.
-
-This file is the synthesis of the database: it takes the mechanisms of Files 03–10 (paged/radix KV, scheduling, chunked prefill, distributed execution, quantization, speculation, kernels) and turns them into a measurement-driven discipline for making a real deployment hit its SLOs at minimum cost. The three layers — algorithms (what to reuse/compute), architecture (keep the GPU fed), kernels (hit the roofline) — all surface here as tuning levers, diagnosed through the metrics and the roofline, validated through the latency-throughput curve. The durable skill is not a set of magic flags but the *methodology*: characterize the workload, reason from the roofline, benchmark the curve, diagnose the bottleneck layer, apply the matching lever, re-measure. That methodology, grounded in the cost models of File 01, is what makes an inference engineer able to tune any model on any engine on any hardware — the practical payoff of the entire database.
-
----
-
-## 31. Appendix: Quick-Reference Tuning Table
-
-| Symptom | Likely cause | Lever |
+| Metric | Definition | Who cares |
 |---|---|---|
-| High P99 TPOT, fine P50 | prefill stalls | enable/tune chunked prefill |
-| High TTFT, fine TPOT | queue wait (capacity) or prefill-starved | add capacity / allow more prefill budget |
-| Throughput collapse past λ | capacity cliff (thrash) | admission control, more replicas, lower `max_num_seqs` |
-| Low decode throughput, GPU "busy" | memory-bound decode | raise batch, quantize (less bytes) |
-| Low decode throughput, GPU idling | scheduler/launch overhead | V1/overlap scheduler, CUDA graphs |
-| Poor multi-GPU scaling | NVLink/NCCL/all-reduce | check topology, custom all-reduce, lower TP×higher DP |
-| Low prefix-cache hit (sharing workload) | KV pool too small / scattered routing | raise KV share, prefix-aware routing |
-| OOM in production | over-set memory util / unbounded length | lower `gpu_memory_utilization`, set `max_model_len` |
-| High $/token | under-batched / wrong precision | raise utilization to 70–85%, quantize, speculate |
-| Slow cold start affecting autoscaling | model load + warmup | proactive scaling, pre-warm, headroom |
+| **TTFT**, time to first token | Arrival of the request to its first token | People waiting for a reaction |
+| **ITL**, inter-token latency | Time between two consecutive tokens | People watching the text appear |
+| **TPOT**, time per output token | `(end-to-end − TTFT) / (output tokens − 1)`, one value per request | Overall reading speed |
+| **End-to-end latency** | Arrival to last token | Programs and agents that need the whole answer |
+| **Output throughput** | Output tokens per second for the server | Cost |
+| **Total throughput** | Input plus output tokens per second | Load comparison |
+| **Request rate** | Requests per second | Capacity planning |
+| **Goodput** | Requests per second that meet *all* latency targets | Everyone (§3) |
 
-This table maps symptoms (from the metrics, §28) to causes (from the mechanisms, Files 03–10) to levers (from §§4–5, §16) — the diagnostic shortcut for the common cases, backed by the deeper reasoning in the body. It's the on-call reference; the methodology (§30) is how you handle the cases not in the table.
+**ITL and TPOT are not the same.** TPOT averages over a request. A stream with 99 gaps of 20 ms and one of 2 seconds has a TPOT of 40 ms, which looks fine, although every reader noticed the pause. ITL is measured per token, and its 99th percentile shows the pause. Report TPOT for speed and a high percentile of ITL, or the longest gap per request, for smoothness.
 
----
+**Some engines send several tokens at once,** through speculative decoding or a streaming interval. Then the time between *messages* is larger than the time between tokens. Check how your tool counts. `vllm bench serve` divides by the number of tokens for TPOT and records ITL per message.
 
-## 32. Cold vs Warm Cache: Worked Impact
+**Reasoning models** need one more metric: the time to the first *visible* token after thinking. TTFT may be 0.3 s while the user stares at a spinner for 40 s.
 
-To make §6.3 concrete, contrast a cold-cache and warm-cache benchmark for a sharing workload (2,000-token shared system prompt, 50-token queries, 200-token outputs, §26).
-
-- **Cold-cache run** (empty cache at start): the first request prefills the full 2,050 tokens and caches the system prompt; subsequent requests hit it. But over a short benchmark, the *measured* throughput is dragged down by the cold start (the early requests paying full prefill) — and if the benchmark is too short, it never reaches the warm steady state. A cold-cache benchmark might report, say, 8 req/s goodput.
-- **Warm-cache run** (system prompt pre-populated): every request hits the cached prefix from the start, prefilling only ~150 tokens. The measured goodput reflects the steady state — say 20 req/s.
-
-The 2.5× difference is entirely an artifact of cache state, not engine capability. Production runs warm (the system prompt is hit constantly), so the warm number (20 req/s) is the realistic capacity, and the cold number badly underestimates it. The correct methodology (§6.3): replay realistic traffic long enough to reach the warm steady state, or pre-warm the cache, and report the steady-state goodput. Reporting the cold number would lead to over-provisioning (sizing the fleet for 8 req/s when 20 is achievable — 2.5× too many GPUs, 2.5× the cost). This is why specifying and controlling the cache state is non-negotiable for benchmarking sharing workloads, and why the prefix-cache hit rate (§28) must be reported alongside throughput — a throughput number without the hit rate is uninterpretable for sharing workloads.
+**Interactivity,** a term used by InferenceX and hardware vendors, is `1 / TPOT`, in tokens per second per user.
 
 ---
 
-## 33. TTFT and TPOT Decomposition, Worked
+## 2. Percentiles, Windows, and Averages
 
-Apply the latency decomposition (File 04 §39) with numbers to localize a latency problem. Suppose P95 TTFT is 1.8 s (SLO 1 s — violated) for a chat workload (300-token prompts).
+**Averages hide the interesting part.** Latency distributions in serving have long tails. A mean TTFT of 0.4 s is compatible with 5% of users waiting for 3 s. Use the median for the typical experience and P95 or P99 for the promise.
 
-**TTFT = queue_wait + prefill_compute + scheduling_overhead.**
-- Measure `prefill_compute`: a 300-token prefill on the model/hardware ≈ 0.1 s (compute-bound, fast for a short prompt). With prefix caching (system prompt cached), the effective prefill is ~100 tokens ≈ 0.03 s.
-- `scheduling_overhead`: ~0.01 s (negligible with V1/overlap).
-- So `queue_wait ≈ 1.8 − 0.03 − 0.01 ≈ 1.76 s` — **the queue wait dominates.**
+**Percentiles cannot be averaged.** If replica A has a P99 of 1 s and replica B of 9 s, the P99 of both together is not 5 s. Combine the *histograms*, as Prometheus does, and compute the percentile from the sum.
 
-The diagnosis: the TTFT problem is *queuing*, not prefill cost — the system is near `λ_max` (requests wait ~1.76 s in the queue before admission). The fix is *capacity* (more replicas to raise `λ_max`) or *admission/scheduling* (prioritize, or shed load), **not** prefill optimization (the prefill is already fast). Had the decomposition shown `prefill_compute` dominating (e.g. a 5,000-token prompt taking 1.5 s to prefill), the fix would be different (chunked prefill won't help TTFT of the prefilling request itself; prefix caching would if the prompt is shared; faster prefill via FP8). The decomposition tells you *which term* is the problem, directing the fix — without it, you might wrongly "optimize prefill" when the issue is queuing (capacity). Similarly for TPOT: decompose into the base decode-step time (batch/context/model — the memory-bound physics, §3.2) plus stall time (prefill interference, §17.1); if stalls dominate, chunked prefill fixes it; if the base step time is the issue, reduce batch (lower TPOT, lower throughput — the trade) or reduce bytes (quantization). The decomposition is the diagnostic that turns "latency is high" into "this specific term is high, so this specific lever applies" — the precision that separates effective tuning from flailing.
+**Percentiles need samples.** P99 of 200 requests is determined by two of them. As a rule, use at least `10 / (1 − p)` requests: 200 for P95, 1,000 for P99, and several times that if you want to compare two configurations (§14).
 
----
+**Windows matter.** At the start of a test the server is empty, and at the end it drains. Both phases are faster than normal operation. Discard them, or make the test so long that they do not count. SGLang's tool can restrict the evaluation to the part with full concurrency (`--steady-state-concurrency-ratio`).
 
-## 34. Benchmark Reproducibility
-
-A practical concern: benchmarks must be *reproducible* to be useful for comparison and regression detection (§19). Sources of variance to control:
-
-- **Warmup:** discard the first requests (kernel compilation/autotuning, File 10 §23; cache warming, §32) — measure steady state only.
-- **Cache state:** specify and control (cold/warm/replayed, §6.3, §32).
-- **Arrival pattern:** use a fixed seed for the Poisson arrival generator so runs are comparable.
-- **Hardware/software versions:** pin the GPU type, driver, CUDA, engine version, model — all affect results.
-- **Run length:** long enough to reach steady state (queues, cache) and to get stable percentiles (P99 needs many samples).
-- **Isolation:** no other load on the GPUs; consistent power/thermal state.
-
-Reproducibility lets you compare engines (§8), validate tuning changes (§19), and detect regressions (a re-run that differs signals a change). Without it, benchmark numbers are noise — a 10% difference could be variance, not a real effect. The discipline: fix all the controllable variables, warm up, run long enough, report percentiles with the configuration (hardware, versions, cache state, dataset, arrival rate) so the result is interpretable and reproducible. This rigor is what makes a benchmark a *measurement* rather than an anecdote, and it's prerequisite to the measurement-driven tuning the file advocates — you can only tune by measurement if the measurements are trustworthy.
+**Requests in agents multiply.** An agent that makes 30 calls in sequence meets the P99 of a single call with a probability of `1 − 0.99³⁰ = 26%`. For such workloads, the tail *is* the typical case.
 
 ---
 
-## 35. Worked Multi-GPU Scaling and Cost Comparison
+## 3. Goodput
 
-Tie scaling efficiency (§9) and cost (§16) together with a worked comparison for LLaMA-3 70B (FP8), choosing between TP=8 (one replica) and TP=4×DP=2 (two replicas) on 8×H100.
+Throughput alone rewards the wrong behaviour. A server can always produce more tokens per second by batching more, until every user waits. Latency alone does as well: an empty server is the fastest.
 
-Suppose benchmarks show:
-- **TP=8:** TPOT 25 ms (well under a 50 ms SLO), throughput 6,000 tok/s, scaling efficiency ~88% (8 GPUs → 7× a single GPU). Goodput (within SLO) ~5,500 tok/s.
-- **TP=4×DP=2:** TPOT 42 ms (under 50 ms SLO), throughput per replica ~3,800 tok/s × 2 = 7,600 tok/s, scaling efficiency ~94% per replica (less AllReduce). Goodput ~7,000 tok/s.
+**Goodput** joins the two: *the rate of requests that meet the service-level objectives* (SLOs). A request with TTFT of 1.9 s and TPOT of 49 ms counts under targets of 2 s and 50 ms. One with TPOT of 51 ms counts as nothing.
 
-**TP=4×DP=2 wins on goodput** (7,000 vs 5,500 tok/s) because it meets the SLO (42 ms < 50 ms) with less AllReduce overhead per replica and scales throughput linearly across two replicas. The $/token (§16) follows: same 8 GPUs, so `$/token` is inversely proportional to goodput → TP=4×DP=2 is `7000/5500 ≈ 1.27×` cheaper per token. *Unless* the SLO were tighter (e.g. 35 ms TPOT), in which case TP=4's 42 ms would violate it and TP=8 (25 ms) would be required, accepting lower throughput for the latency. This is the latency-headroom-vs-throughput trade (File 05 §16) quantified: **use the lowest TP that meets the latency SLO, scale throughput with DP** — TP=4×DP=2 here, because TP=4 has latency headroom under the 50 ms SLO. The decision is made by measurement (the TPOT at each TP vs the SLO), not by rule of thumb, and it directly determines $/token. This worked comparison is the multi-GPU instance of the file's thesis: measure (the scaling efficiency and TPOT), reason from the goal (goodput per dollar), and choose the configuration the measurements support.
+Typical objectives:
 
----
+| Application | TTFT P95 | TPOT P95 |
+|---|---|---|
+| Code completion | 0.3 s | 15 ms (often end-to-end below 0.5 s) |
+| Chat | 1–2 s | 40–50 ms |
+| Voice assistant | 0.3–0.5 s | 50 ms |
+| Agents | 2–5 s | 15–30 ms |
+| Document processing | 10–60 s | not relevant |
+| Batch | hours | not relevant |
 
-## 36. The Tuning Mindset
+People read 5 to 8 tokens per second. A TPOT of 50 ms, 20 tokens per second, already exceeds that comfortably. Faster output is useful when nobody reads it: in reasoning, in code, and between agents.
 
-Closing the file, the durable mindset for performance work:
-
-1. **Start from the workload, not the knobs.** Characterize (§22) before tuning. The workload's prefill/decode balance, sharing fraction, length distributions, and SLOs determine which levers matter.
-2. **Reason from the roofline.** Compute the theoretical limits (§3); know whether you're compute- or memory-bound; the gap to the roofline directs the fix.
-3. **Optimize goodput, not throughput.** The SLO-meeting rate per GPU-dollar is the objective (§2, §16), not raw tokens/sec.
-4. **Measure the curve.** The latency-throughput curve (§20) is the central artifact — it gives goodput, shows the cliff, validates changes.
-5. **Diagnose top-down.** Metrics → which layer (algorithm/architecture/kernel, File 09 §44) → which kernel/parameter → fix → re-measure (§11, §24).
-6. **Apply the matching lever.** Each symptom maps to a cause to a lever (§31); don't apply decode levers to prefill problems or micro-optimize non-bottlenecks.
-7. **Validate and monitor.** Benchmark every change, roll out via canary, monitor leading indicators, stay off the cliff (§19, §23, §28).
-
-This mindset — workload-first, roofline-grounded, goodput-targeted, measurement-driven, top-down-diagnostic — is what this file teaches, and it's the practical capstone of the database. Files 01–10 built the understanding of *how* the systems work (the cost models, the mechanisms, the kernels); this file turns that understanding into the *discipline* of making a real deployment fast and cheap while meeting its SLOs. An inference engineer who internalizes both — the mechanisms and the tuning methodology — can take any model, any engine, any hardware, any workload, and systematically drive it to its goodput-per-dollar optimum. That capability, not any specific benchmark number or flag value, is the goal. The remaining files (12–20) cover specialized techniques (speculative decoding, long context, multimodal, advanced research, hardware, framework comparison, LoRA, operations, business) that deepen specific areas, but the tuning methodology here is the lens through which all of them connect to the practical question every deployment must answer: *how do I serve this workload within its SLOs at the lowest cost?*
+Tools compute goodput directly: `vllm bench serve --goodput ttft:2000 tpot:50`, and `--goodput` in SGLang's benchmark.
 
 ---
 
-## 37. Appendix: Source Pointers
+## 4. A Model of a Server
 
-- **Benchmark tools:** vLLM `benchmarks/` (`benchmark_serving.py`, `benchmark_throughput.py`, `benchmark_latency.py`); SGLang `python -m sglang.bench_serving`.
-- **Metrics:** vLLM `/metrics` (Prometheus); the `vllm:*` metric families (§28). SGLang analogous metrics + `--enable-metrics`.
-- **Profiling:** Nsight Systems (`nsys`), Nsight Compute (`ncu`) — File 10 §12; engine `--profile`/`--enable-profiling`.
-- **Datasets:** ShareGPT (realistic chat), Alpaca, custom traces — §6.1.
-- **Roofline:** File 01 §2 (the analytical foundation); per-kernel roofline via ncu (File 10 §12.2, §20).
-- **The mechanisms tuned:** Files 03 (KV memory), 04 (scheduler), 05 (distributed), 06 (quantization), 08–09 (SGLang), 10 (kernels), 12 (speculation), 13 (long context).
+To understand curves, one needs a model. File 04 §11 derived that a step takes
 
-The tuning workflow ties these together: characterize the workload → consult the mechanism files for the relevant levers → set the configuration → benchmark the curve with the tools → read the metrics → diagnose → iterate. This file is the hub; the mechanism files are the spokes; the measurement tools are the instrument; goodput-per-dollar is the destination.
+```
+t_step = fixed + (KV tokens in the batch) · a + (prefill tokens in the step) · b
+```
+
+For the running example, a 70B model with FP8 weights and FP8 KV on four H100 (File 09 §31), realistic values are:
+
+```
+fixed = 12 ms                     reading weights, communication, small kernels
+a     = 1.63 · 10⁻⁵ ms per token  1 million KV tokens add 16 ms
+b     = 0.025 ms per token        40,000 prefill tokens per second
+pool  = 1,270,000 KV tokens
+```
+
+### 4.1 Calibrating it
+
+Three short experiments on an empty server determine the parameters:
+
+1. **Fixed part.** One request with 100 prompt and 1,000 output tokens. TPOT is `fixed` plus a negligible amount: for example 12.1 ms.
+2. **Prefill.** One request with 32,000 uncached tokens and one output token. TTFT is about `32,000 · b` plus one fixed part per chunk. A result of 1.0 s with 16 chunks gives `(1,000 − 16 · 12) / 32,000 = 0.025 ms`.
+3. **KV reading.** 100 simultaneous requests with 8,000 prompt and 500 output tokens. Measure TPOT when all are decoding: 25 ms. Then `a = (25 − 12) / 800,000 = 1.6 · 10⁻⁵ ms`.
+
+Take care that prefix caching does not spoil experiments 2 and 3, by using random prompts. The pool size is in the startup log.
+
+Compare the values with the theoretical ones from File 01. If `fixed` is twice as high as reading the weights would explain, look at communication and launch overhead before anything else.
+
+### 4.2 Values for other systems
+
+The parameters can be *estimated* for hardware you do not have: bandwidth-limited terms at 75% of the peak, compute at 60%, and 1 to 5 ms for communication and small kernels. All values assume FP8 weights and FP8 KV:
+
+| System | Fixed | `a`, ms per token | `b`, ms per token | Pool | Requests/s by §7 |
+|---|---|---|---|---|---|
+| 8B on 1 H100 | 4.2 ms | 2.6 · 10⁻⁵ | 0.013 | 0.95 M | 21 |
+| 8B on 1 B200 | 2.3 ms | 1.1 · 10⁻⁵ | 0.006 | 2.4 M | 46 |
+| 70B on 4 H100 | 12 ms | 1.6 · 10⁻⁵ | 0.029 | 1.3 M | 12 |
+| 70B on 4 B200 | 7.9 ms | 0.7 · 10⁻⁵ | 0.013 | 3.5 M | 25 |
+| 70B on 2 MI355X | 9.8 ms | 1.4 · 10⁻⁵ | 0.023 | 2.8 M | 15 |
+
+Treat them as a starting point for planning, with an uncertainty of perhaps 30%, and replace them by measurements as soon as possible. The table also shows the use of such a model before a purchase: it takes minutes to see that, for this workload, eight H100 with an 8B model serve seven times as many users as with a 70B model, or that two large GPUs can replace four small ones.
+
+The parameters can also be fitted to production data: collect step time, KV tokens, and prefill tokens per step from the logs or metrics, and run a linear regression. With them, you can predict most of what a benchmark will show *before* you run it, and recognize when something is wrong.
 
 ---
 
-## 38. Worked Example: Cost Reduction Campaign
+## 5. A Simulator You Can Run
 
-To synthesize the cost levers (§16) into a realistic narrative, trace a cost-reduction campaign on a chat deployment initially running LLaMA-3 70B in BF16 at TP=8, serving a workload at $X/1M tokens.
+The following program simulates one replica with continuous batching. Time advances step by step. In each step, all running requests receive a token, and the rest of the token budget is filled with prompts, as in vLLM. It needs only NumPy and simulates 20 minutes of traffic in a few seconds.
 
-1. **Baseline:** BF16, TP=8, no prefix caching, no speculation. Measure goodput and $/token. Suppose $1.20/1M tokens.
-2. **Enable prefix caching** (shared system prompt, §26): prefill drops ~14× for cache-warm requests → goodput rises ~1.8× → $/token falls to ~$0.67. *Biggest single win for this sharing workload.*
-3. **Switch to FP8 weights** (§16.2): ~1.8× decode throughput, and fits on fewer GPUs — re-benchmark to TP=4×DP=2 (better scaling, §35) → goodput rises further, $/token to ~$0.45.
-4. **Add speculative decoding** (decode-bound chat, §17): ~1.7× decode speedup at ~65% acceptance → $/token to ~$0.30.
-5. **FP8 KV cache** (§18): doubles KV-bound concurrency → larger batches within memory → modest further gain → ~$0.27.
-6. **Right-size utilization to 70–85%** (§29): ensure replicas operate in the cost-optimal band, not under-batched → final ~$0.25/1M tokens.
+```python
+import numpy as np
 
-The campaign stacked the applicable levers (prefix caching for sharing, FP8 for memory/compute, speculation for decode, KV FP8 for concurrency, utilization for efficiency) to cut $/token ~4.8× ($1.20 → $0.25), each validated by re-benchmarking goodput (§19). The order matters — prefix caching first (biggest win for sharing), then the precision and speculation levers, each re-measured. This is cost optimization as a *campaign*: identify the applicable levers from the workload profile (§22), stack them, validate each by the goodput/$ it delivers, and arrive at the optimum. The 4.8× reduction is typical of what's achievable moving from a naive BF16 baseline to a fully-tuned deployment — and it's why mastery of these levers (the content of Files 03–10, applied through this file's methodology) directly determines whether an inference business has a cost advantage or a 5× disadvantage (File 20 §moat). The levers are the same ones the entire field uses to drive down inference cost (File 01 §8's price trajectory); applying them systematically to a specific workload is the inference engineer's core value.
+def simulate(rate, minutes=20, budget=2048, max_seqs=256, kv_cap=1_270_000, hit=0.0,
+             cv=1.0, prompt=2000, output=300, sigma=1.0, fixed=12.0, per_kv=1.63e-5,
+             per_prefill=0.025, seed=0, closed=None):
+    """One replica with continuous batching. Times in ms. Returns per-request arrays."""
+    rng = np.random.default_rng(seed)
+    n = int(rate * 60 * minutes) if closed is None else int(closed * 40)
+    ln = lambda mean: np.maximum(1, rng.lognormal(np.log(mean) - sigma**2 / 2, sigma, n)).astype(int)
+    P, O = np.minimum(ln(prompt), 60_000), np.minimum(ln(output), 8_000)
+    todo = np.maximum(1, (P * (1 - hit)).astype(int))           # uncached prompt tokens
+    if closed is None:                                          # open loop, gamma gaps
+        arr = np.cumsum(rng.gamma(1 / cv**2, cv**2 * 1000 / rate, n))
+    else:
+        arr = np.where(np.arange(n) < closed, 0.0, np.inf)      # closed loop
+    ttft, tpot, gap, e2e = (np.zeros(n) for _ in range(4))
+    first, last = np.zeros(n), np.zeros(n)
+    left, out = todo.copy(), np.zeros(n, int)
+    run, wait, nxt, t, used, steps, done, issued = [], [], 0, 0.0, 0, 0, 0, closed
+    while done < n:
+        while nxt < n and arr[nxt] <= t: wait.append(nxt); nxt += 1
+        if not run and not wait: t = arr[nxt]; continue
+        dec = [i for i in run if left[i] == 0]
+        room = budget - len(dec); pre = 0
+        for i in [i for i in run if left[i] > 0]:               # continue started prompts
+            c = min(left[i], room); left[i] -= c; room -= c; pre += c
+        while wait and room > 0 and len(run) < max_seqs and used + P[wait[0]] + O[wait[0]] <= kv_cap:
+            i = wait.pop(0); run.append(i); used += P[i] + O[i]
+            c = min(left[i], room); left[i] -= c; room -= c; pre += c
+        kv = P[run].sum() + out[run].sum()
+        t += fixed + per_kv * kv + per_prefill * pre; steps += 1
+        for i in [i for i in run if left[i] == 0]:              # one token each
+            out[i] += 1
+            if out[i] == 1: first[i] = t; ttft[i] = t - arr[i]
+            else: gap[i] = max(gap[i], t - last[i])
+            last[i] = t
+            if out[i] >= O[i]:
+                run.remove(i); used -= P[i] + O[i]; done += 1
+                e2e[i] = t - arr[i]; tpot[i] = (t - first[i]) / max(1, O[i] - 1)
+                if closed is not None and issued < n: arr[issued] = t; issued += 1
+    return dict(ttft=ttft, tpot=tpot, gap=gap, e2e=e2e, O=O, P=P, arr=arr, end=t, steps=steps)
 
-### 38.1 Why the order and validation matter
+def report(r, slo_ttft=2000, slo_tpot=50):
+    n = len(r["O"]); w = slice(n // 10, n * 9 // 10)            # skip warm-up and drain
+    span = (r["arr"][w].max() - r["arr"][w].min()) / 1000
+    ok = (r["ttft"][w] <= slo_ttft) & (r["tpot"][w] <= slo_tpot)
+    q = lambda k, p: np.percentile(r[k][w], p)
+    return dict(served=r["O"].sum() / r["end"] * 1000, ttft50=q("ttft", 50), ttft95=q("ttft", 95),
+                tpot50=q("tpot", 50), tpot95=q("tpot", 95), gap95=q("gap", 95),
+                ok=ok.mean(), goodput=ok.sum() / span)
 
-A subtle point in the campaign: the levers interact, so the order and per-step validation matter. Switching to FP8 weights *before* re-evaluating the parallelism would miss the TP=8→TP=4×DP=2 opportunity that FP8's smaller footprint enables (§35) — the precision change unlocked a parallelism change. Enabling speculation *before* prefix caching would show a smaller relative gain (the prefill cost would still dominate). And applying speculation to a high-batch compute-saturated regime would show little benefit (§17.3) — its value depends on the batch regime the *other* levers produce. So the campaign isn't "apply all levers" but "apply the applicable levers in an order that accounts for their interactions, validating each by re-measured goodput/$." This is why cost optimization is a measurement-driven *campaign*, not a checklist — the levers compound and interact, and only re-measuring after each reveals the true effect and the next opportunity. The discipline (§30) — measure, apply the matching lever, re-measure — applied iteratively, is what converts the mechanisms into the 4.8× cost reduction, and it's the same discipline that, applied continuously as models and traffic evolve (§19), keeps a deployment at its cost-optimal point over time.
+print(report(simulate(rate=10)))
+```
 
-A final caution: each lever must also pass the *quality* gate (File 06 §12). FP8 weights, FP8 KV, and aggressive quantization can shift output quality, and speculative decoding (while lossless to the target distribution, File 12) depends on the draft's acceptance. So the campaign's per-step validation isn't only goodput/$ but also a quality check on the target task — a cost reduction that degrades quality below the acceptable bar is not a win. The full validation is therefore two-dimensional: does the lever improve goodput/$ *and* preserve quality? Only levers passing both are kept. This is why the workload characterization (§22) includes a quality bar, and why cost optimization and quality validation proceed together — the cheapest deployment that still meets the quality requirement is the actual optimum, not the cheapest deployment outright. This two-dimensional optimization — minimize $/token subject to both the latency SLOs (goodput) and the quality bar — is the complete statement of the production tuning problem, and it is the problem every serious inference deployment, and every hosted-inference business (File 20), is continuously solving. Holding that complete objective — goodput within SLO, at minimum cost, above the quality bar — in mind is what keeps tuning honest: it prevents chasing throughput that violates latency, cost reductions that degrade quality, or benchmark wins that don't transfer to production. The objective is the anchor; the methodology (§30) is the path; the mechanisms (Files 03–10) are the levers; and the measurement (the curve, the metrics) is the feedback that closes the loop. Master that loop and the daunting space of flags, engines, models, and hardware collapses into a tractable, repeatable engineering practice — which is the practical liberation this file aims to deliver: not a memorized recipe that ages with the next release, but a methodology that adapts to whatever models, engines, and accelerators the field produces next. That adaptability — the ability to re-derive the right configuration from first principles for each new situation — is the difference between an engineer who can only follow recipes and one who can author them — and authoring them, from the workload and the roofline, is the craft this database exists to teach. The flags change with every release; the workload determines which matter; the roofline explains why; the curve measures the result; and the disciplined loop — characterize, reason, measure, diagnose, apply, re-measure — turns the sprawling, ever-changing space of inference tuning into a methodical engineering practice that produces, reliably, a deployment serving its workload within SLOs at the lowest sustainable cost.
+**Its simplifications.** The output length is known at admission, so that preemption never happens. CPU time, detokenization, and the network are free. The step-time formula is linear. Real systems are therefore somewhat worse near saturation. The *shapes* of the curves are the same as in measurements, and shapes are what this file is about.
+
+**Default workload:** prompts of 2,000 and outputs of 300 tokens on average, log-normally distributed with a long tail, Poisson arrivals, SLO of 2 s TTFT and 50 ms TPOT.
+
+---
+
+## 6. The Load Curve
+
+The most important experiment in serving is to raise the request rate step by step.
+
+| Requests/s | Output tokens/s | TTFT P50 | TTFT P95 | TPOT P50 | TPOT P95 | Within SLO | Goodput |
+|---|---|---|---|---|---|---|---|
+| 2 | 640 | 0.05 s | 0.26 s | 14 ms | 16 ms | 100% | 2.1 |
+| 5 | 1,500 | 0.07 s | 0.39 s | 17 ms | 24 ms | 100% | 5.1 |
+| 8 | 2,350 | 0.12 s | 0.54 s | 24 ms | 35 ms | 99% | 8.0 |
+| 10 | 2,820 | 0.17 s | 0.87 s | 31 ms | 50 ms | 95% | **9.4** |
+| 11 | 3,110 | 0.22 s | 1.1 s | 37 ms | 60 ms | 87% | **9.4** |
+| 12 | 3,410 | 0.35 s | 1.6 s | 45 ms | 66 ms | 67% | 7.8 |
+| 13 | 3,690 | 2.2 s | 5.6 s | 63 ms | 68 ms | 12% | 1.5 |
+| 14 | 3,690 | 27 s | 59 s | 63 ms | 67 ms | 0% | 0 |
+
+(Arrivals are random, so the realized rate differs slightly from the nominal one.) Three regions are visible.
+
+**Light load (up to 5 requests per second).** The server has reserves. Latency hardly depends on the load.
+
+**The working range (5 to 11).** TPOT rises steadily, because the batch grows. TTFT remains good. Throughput rises almost in proportion.
+
+**The cliff (from 12).** Between 12 and 13 requests per second, the share of good requests falls from 67% to 12%. At 14, more requests arrive than the server can process, the queue grows without limit, and the measured latency depends only on how long the test runs.
+
+**Three numbers describe the server:** maximum throughput 3,690 tokens per second, maximum goodput 9.4 requests per second, and the rate at the edge of the cliff, about 12. A vendor would advertise the first. You should plan with the second, minus a reserve (§29).
+
+### 6.1 The same curve under different promises
+
+How much does a stricter objective cost? The runs are the same, and only the evaluation differs:
+
+| Requests/s | Strict: 0.5 s, 30 ms | Standard: 2 s, 50 ms | Relaxed: 5 s, 100 ms |
+|---|---|---|---|
+| 6 | 5.8 | 6.0 | 6.1 |
+| 7 | 6.3 | 7.1 | 7.1 |
+| 8 | **6.7** | 8.0 | 8.1 |
+| 9 | 5.8 | 8.8 | 9.0 |
+| 10 | 3.9 | **9.4** | 9.9 |
+| 11 | 2.2 | **9.4** | 10.8 |
+| 12 | 0.8 | 7.8 | **11.7** |
+| 13 | 0.1 | 1.5 | 11.4 |
+
+The strict target reduces capacity by 29%, and the relaxed one raises it by 24%. A premium tier with "twice as fast" responses therefore costs the provider about 40% more hardware than the standard tier. Such a table is the right basis for a discussion with product managers, who otherwise ask for the strictest number without knowing its price.
+
+It also shows that the *position of the maximum* moves. A server operated at 12 requests per second is optimal for relaxed goals and useless for strict ones. There is no "best configuration" without an objective.
+
+---
+
+## 7. Little's Law and Why There Is a Cliff
+
+**Little's law** connects three averages in any stable system:
+
+```
+requests in the system = arrival rate · average time in the system
+```
+
+At 8 requests per second, a request stays about `0.17 + 300 · 0.025 = 7.7 s`, so 62 requests run at the same time on average. At 11, each stays longer, `11 · 11.5 = 127`.
+
+This contains a feedback loop. More load means a larger batch, a larger batch means slower steps, slower steps mean longer stays, and longer stays mean an even larger batch. As long as throughput grows faster than demand, the system finds an equilibrium. At the cliff, it no longer does.
+
+Where is the limit? Per request, the server must do a certain amount of *exclusive* work: 2,000 prompt tokens at 0.025 ms, which is 50 ms. That alone limits the rate to 20 per second. Decoding shares its steps between all requests, but reading KV is exclusive: 300 steps with 2,150 KV tokens each at `1.63 · 10⁻⁵` ms add 10.5 ms. The fixed 12 ms per step are shared by the batch, and at 256 requests they cost `300 · 12 / 256 = 14 ms` per request. The sum is 75 ms, or **13.4 requests per second**. The simulated server reaches 13.0 (§13).
+
+*This calculation takes two minutes and predicts capacity to within a few percent.* It also shows what to improve. Two thirds of the cost are prefill, which nobody would guess from watching a decode-heavy chat service.
+
+### 7.1 Recovery after a burst
+
+The same reasoning predicts how long an overload lasts. Let the capacity be 13 requests per second and normal traffic 8. For five minutes, 20 per second arrive.
+
+```
+Backlog at the end of the burst:   (20 − 13) · 300 s   = 2,100 requests
+Free capacity afterwards:          13 − 8              = 5 per second
+Time to recover:                   2,100 / 5           = 420 s
+```
+
+The simulation agrees: TTFT climbs to 167 seconds, and its P95 falls below 2 seconds 420 seconds after the burst has ended. More than 9,000 requests, nearly all from a period of twelve minutes, miss the target because of a five-minute event. A burst of two minutes at the same rate still spoils 3,200 requests and needs two more minutes to recover.
+
+Two conclusions. **The time to recover depends on the reserve:** at a normal load of 11 instead of 8, it would be `2,100 / 2 = 1,050` seconds, more than 17 minutes. And **new replicas help only if they are ready sooner than the queue disappears on its own.** With a startup time of eight minutes, autoscaling comes too late for this event (File 19).
+
+---
+
+## 8. Burstiness
+
+Real traffic is not a Poisson process. Users react to events, batch jobs start on the hour, and agents fan out. Burstiness is described by the coefficient of variation (CV) of the time between arrivals: 0 for a metronome, 1 for Poisson, 2 and more for bursts.
+
+| CV | TTFT P95 at 8/s | Within SLO | TTFT P95 at 11/s | Within SLO |
+|---|---|---|---|---|
+| 0.3 | 0.40 s | 100% | 0.85 s | 91% |
+| 1 (Poisson) | 0.54 s | 99% | 1.1 s | 87% |
+| 2 | 1.1 s | 95% | 2.7 s | 66% |
+| 3 | 3.0 s | 84% | 5.0 s | 42% |
+
+The *average* load is the same in every row. At 8 requests per second, a server that handles Poisson traffic perfectly fails for every sixth request at a CV of 3.
+
+**Consequences.** Test with bursts. In `vllm bench serve`, `--burstiness` is the shape parameter of a gamma distribution, `1 / CV²`: a value of 0.25 gives a CV of 2, and `inf`-rate tests say nothing about it. Better still, replay recorded timestamps. And remember that a *large* pool of servers smooths bursts: the relative fluctuation falls with the square root of the traffic. This is a strong argument for sharing capacity between applications.
+
+---
+
+## 9. The Token Budget
+
+`max_num_batched_tokens` limits prompt tokens per step (File 04 §5). The simulation shows both of its effects.
+
+| Budget | Longest gap, P95 | TTFT P95 at 8/s | Within SLO at 8/s | TTFT P95 at 11/s | Within SLO at 11/s |
+|---|---|---|---|---|---|
+| 512 | 27 ms | 4.2 s | 75% | 267 s, overloaded | 0% |
+| 1,024 | 40 ms | 0.90 s | 100% | 4.6 s | 58% |
+| 2,048 | 66 ms | 0.54 s | 99% | 1.1 s | 87% |
+| 4,096 | 117 ms | 0.47 s | 99% | 0.73 s | 88% |
+| 8,192 | 219 ms | 0.44 s | 99% | 0.66 s | 88% |
+| 16,384 | 424 ms | 0.43 s | 99% | 0.66 s | 88% |
+
+**A small budget buys smoothness with capacity.** At 512, each step carries at most 512 prompt tokens and costs 12 ms of fixed time. The server needs 22,000 prompt tokens per second at rate 11, but it can process only `512 / (12 + 5 + 13) ms = 17,000`. It collapses at a load that others handle easily.
+
+**A large budget brings little beyond a certain point.** From 4,096 on, TTFT hardly improves, and only the longest pause grows, up to 0.4 s.
+
+**The knee lies where `b · budget` is a few times the fixed cost.** Here 2,048 tokens take 51 ms against 12 ms. This rule transfers to other hardware. On a B200 with three times the prefill speed, the same pause allows 6,000 tokens.
+
+The engines' defaults (2,048 for servers on smaller GPUs, 8,192 on H100 class, 16,384 on the largest) follow this logic, with a preference for throughput.
+
+---
+
+## 10. The Concurrency Limit
+
+`max_num_seqs` (vLLM) and `--max-running-requests` (SGLang) limit the batch.
+
+| Limit | At 8/s: TTFT P95 | TPOT P95 | At 11/s: TTFT P95 | TPOT P95 | Within SLO | Max. tokens/s |
+|---|---|---|---|---|---|---|
+| 64 | 3.2 s | 31 ms | 293 s, overloaded | 30 ms | 0% | 2,480 |
+| 128 | 0.54 s | 35 ms | 3.9 s | 48 ms | 67% | 3,220 |
+| 192 | 0.54 s | 35 ms | 1.1 s | 60 ms | 87% | 3,560 |
+| 256 | 0.54 s | 35 ms | 1.1 s | 60 ms | 87% | 3,690 |
+
+The limit exchanges one kind of latency for another. With 128, TPOT never exceeds 50 ms, and the waiting moves into the queue. *Overall goodput is not better.* A limit is useful for three purposes: to guarantee TPOT for those who have been admitted, to move excess requests to other replicas early, and to prevent memory exhaustion.
+
+### 10.1 From a cliff to a plateau
+
+A batch limit alone moves the problem into the queue. Combine it with **rejection**: a request that has waited more than 1.2 seconds is refused, and the client or router tries elsewhere.
+
+| Requests/s offered | No protection | Rejection only | Limit of 130 plus rejection |
+|---|---|---|---|
+| 12 | 7.8 | – | **10.6** |
+| 14 | 0 | 1.6 | **10.9** |
+| 16 | 0 | 0.5 | **10.9** |
+
+*(Goodput in requests per second.)*
+
+Three lessons follow. Under overload, the protected server delivers *more* good answers than the unprotected one ever does, even at its best point, because the batch stays in the efficient range. Rejection alone does not help, since the admitted requests still push the batch beyond the TPOT target. And the plateau is flat: twice the load does no harm. **Every production service should have both limits.** vLLM provides `--max-num-seqs` and the queue limits of File 04 §16, and SGLang `--max-running-requests` and `--max-queued-requests`.
+
+To find the batch limit, solve the step-time formula for the TPOT target. The steps must stay below 50 ms including the prefill that is mixed in. In a steady state, the prefill of all arrivals takes a share of `λ · 50 ms` of every second, here 55% at 11 requests per second. So pure decoding steps must stay below about `50 · 0.45 = 22 ms`: `(22 − 12) / (1.63 · 10⁻⁵ · 2,150) = 285`. The simulation says 130 to 150, since short requests with bad luck and the P95 are stricter than the average. *Start with half of the calculated value, and adjust by measurement.*
+
+**The row with 64 is the classic misconfiguration.** All metrics on the GPU look relaxed. TPOT is excellent. And users wait for minutes, because a number in a configuration file is too small.
+
+---
+
+## 11. Prefix Caching
+
+Assume that a share of all prompt tokens is found in the cache.
+
+| Hit rate | Goodput at 12/s | At 16/s | At 20/s | At 24/s | TTFT P95 at 16/s |
+|---|---|---|---|---|---|
+| 0% | 7.8 | 0 | – | – | overloaded |
+| 50% | 11.7 | 15.7 | 2.6 | 0 | 0.34 s |
+| 80% | 11.7 | 15.8 | 20.1 | 24.1 | 0.08 s |
+
+From zero to 80%, the capacity of the same hardware rises from 9.4 to more than 24 requests per second. No kernel, no quantization, and no scheduler comes close to this effect, and it may cost nothing but the order of text in a prompt (File 07 §4).
+
+It also explains why benchmark results differ so widely. *Whoever runs a test with repeated prompts, deliberately or not, measures the left or the right end of this table.* Always report the hit rate together with the result.
+
+---
+
+## 12. Bytes Per Token of KV
+
+Changing the KV cache from FP8 to BF16 doubles `a` and halves the pool:
+
+| | TPOT P50 at 8/s | TPOT P50 at 11/s | Within SLO at 11/s |
+|---|---|---|---|
+| FP8 KV | 24 ms | 37 ms | 87% |
+| BF16 KV | 30 ms | 61 ms | 18% |
+
+At moderate load, the difference is 25%, and near the limit it decides between working and failing. This is a general pattern: *a change that looks small on an idle server may have a large effect near saturation, where every millisecond feeds back into the batch size* (§7). Always evaluate options under load.
+
+### 12.1 Speculative decoding under load
+
+The simulator can be extended by speculation. Each decoding request now costs `k + 1` verified tokens per step, drafting adds 3% to the fixed time per draft token, and each draft token is accepted with probability `p`, up to the first rejection. (Here, decode tokens also pay the compute cost `b`, which is why the values without speculation are slightly worse than in §6.)
+
+| | TPOT P50 at 1/s | At 8/s | At 11/s | Within SLO at 11/s |
+|---|---|---|---|---|
+| No speculation | 12.7 ms | 27 ms | 49 ms | 53% |
+| `k = 2`, `p = 0.7` | 6.2 ms | 12 ms | 21 ms | **97%** |
+| `k = 4`, `p = 0.7` | **5.2 ms** | **11 ms** | 20 ms | 88% |
+| `k = 4`, `p = 0.4` | 8.9 ms | 24 ms | 42 ms | 0%, overloaded |
+
+With good drafts, speculation halves TPOT at every load, and since requests leave sooner, the batch shrinks and capacity rises too. This contradicts the common statement that speculation helps only at low load. *For models whose decoding is limited by reading KV and weights, it can help up to the cliff.* But the last row shows the danger. With poor acceptance, the same option breaks a server at a load that it could otherwise bear, because rejected tokens consume the compute time that prefill needs.
+
+Note also that the best `k` depends on the load: 4 at low load, 2 near saturation. File 12 discusses engines that adapt it automatically.
+
+---
+
+## 13. Open and Closed Loops
+
+There are two ways to generate load.
+
+**Closed loop:** a fixed number of clients, each sending its next request when the previous one is finished. The option is `--max-concurrency`.
+
+**Open loop:** requests arrive at given times, no matter how the server is doing. The option is `--request-rate`.
+
+The closed loop for the same server:
+
+| Clients | Requests/s | Output tokens/s | TTFT P95 | TPOT P50 |
+|---|---|---|---|---|
+| 1 | 0.2 | 83 | 0.13 s | 12 ms |
+| 8 | 2.0 | 575 | 0.21 s | 13 ms |
+| 32 | 6.0 | 1,720 | 0.25 s | 18 ms |
+| 64 | 8.5 | 2,630 | 0.31 s | 24 ms |
+| 128 | 11.0 | 3,390 | 0.46 s | 37 ms |
+| 192 | 12.5 | 3,760 | 0.92 s | 51 ms |
+| 256 | 13.0 | 3,900 | 2.5 s | 64 ms |
+
+Nothing ever collapses here. When the server slows down, the clients send less. This is *coordinated omission*: the test politely stops asking exactly when it would hurt. The table is correct for a system with a fixed number of agents or batch workers. For a public service with thousands of independent users, it is much too optimistic about latency.
+
+**Use the closed loop** to measure throughput at a certain batch size, to compare engines in a stable state, and for batch jobs. **Use the open loop** to find the capacity of a service. Do not mix the two by giving a rate *and* a low concurrency limit without intention: the limit silently turns an open test into a closed one.
+
+---
+
+## 14. How Long Must a Test Run?
+
+The same experiment at 11 requests per second with different random seeds:
+
+| Duration | TTFT P95 for three seeds | Within SLO |
+|---|---|---|
+| 1 minute (660 requests) | 0.69 s, 0.87 s, 1.34 s | 92%, 95%, 87% |
+| 5 minutes | 1.09 s, 1.40 s, 1.58 s | 90%, 85%, 88% |
+| 20 minutes (13,200 requests) | 1.26 s, 1.18 s, 1.14 s | 86%, 84%, 85% |
+
+A one-minute test varies by a factor of two and is systematically too optimistic, because the queue has not had time to build up. Someone who compares two configurations with one-minute runs and finds a 20% difference has measured noise.
+
+**Practical rules**
+
+- Near saturation, run at least 10 to 20 minutes. At light load, fewer minutes suffice.
+- Repeat with three different seeds. If the results overlap, the configurations are equal for you.
+- Use the *same* seeds for both configurations. The comparison then becomes much sharper, because both see identical traffic.
+- Report the spread, not only the mean.
+
+### 14.1 Is B better than A?
+
+Suppose configuration A yields TTFT P95 values of 1.26, 1.18, and 1.14 s with three seeds, and B yields 1.10, 1.07, and 1.01 s with *the same* seeds. The ranges nearly touch, and one might hesitate. But compare in pairs: B is better by 0.16, 0.11, and 0.13 s, each time. The mean difference is 0.13 s with a spread of 0.025, which is convincing. Pairing removes the variation that both have in common, the luck of the arrival times.
+
+For percentiles, resampling is simple and robust: draw requests with replacement a thousand times, compute P95 each time, and look at the range. Resample whole time blocks of a minute and not single requests, because neighbouring requests influence each other.
+
+And before you celebrate 4%, ask whether anybody would notice, and what it costs to maintain the option that brings it.
+
+---
+
+## 15. Length Distributions
+
+Many benchmarks use fixed lengths, such as 1,024 tokens in and 128 out. With equal averages but almost constant lengths, the simulated server looks better:
+
+| | TTFT P95 at 11/s | TPOT P95 | Within SLO | Goodput at 12/s |
+|---|---|---|---|---|
+| Fixed lengths | 0.42 s | 45 ms | 99% | 10.5 |
+| Log-normal, long tail | 1.1 s | 60 ms | 87% | 7.8 |
+
+One prompt of 40,000 tokens blocks the budget for 20 steps, and everybody behind it waits. Fixed lengths also let all requests of a batch finish together, produce perfectly full tiles, and avoid fragmentation. *Synthetic fixed-length tests are fine for regression tests and wrong for capacity planning.*
+
+**Who waits?** At 10 requests per second, grouped by prompt length:
+
+| Prompt tokens | Share of requests | TTFT P50 | TTFT P95 |
+|---|---|---|---|
+| below 1,000 | 42% | 0.10 s | 0.80 s |
+| 1,000–3,000 | 39% | 0.15 s | 0.86 s |
+| 3,000–10,000 | 17% | 0.28 s | 0.91 s |
+| above 10,000 | 2% | 0.59 s | 1.41 s |
+
+The medians reflect a request's own size, as expected. The P95 values are nearly equal in all classes below 10,000. A short prompt that arrives behind a long one waits as long as the long one does. *Under first-come-first-served scheduling, the tail of small requests is made by large requests.* This is what cache-aware and size-aware policies (File 08 §11 and §12) try to repair.
+
+The workload type changes the picture even more. The same server, with the same definition of good service:
+
+| Workload | Prompt / output | Hit rate | Goodput, about | Output tokens/s at that point |
+|---|---|---|---|---|
+| Chat | 2,000 / 300 | 0% | 9.4/s | 2,800 |
+| RAG | 6,000 / 200 | 0% | 2.8/s | 610 |
+| RAG with good caching | 6,000 / 200 | 60% | 6.8/s | 1,370 |
+| Agents | 20,000 / 400 | 60% | 1.5/s | 830 |
+| Agents, good caching | 20,000 / 400 | 95% | more than 3/s | more than 1,200 |
+| Reasoning | 1,000 / 3,000 | 0% | more than 2.5/s | more than 6,200 |
+
+The output rate of one server ranges from 610 to over 6,000 tokens per second. *A statement such as "model X runs at 5,000 tokens per second on Y" has no meaning without the workload.*
+
+---
+
+## 16. Benchmark Tools
+
+| Tool | Strengths |
+|---|---|
+| `vllm bench serve` | Many data sets, rate and concurrency control, burstiness, ramps, goodput, timeline plots |
+| `vllm bench sweep serve` / `serve_workload` | Starts servers with different options and compares them; finds the latency-throughput curve |
+| `vllm bench throughput`, `latency`, `startup`, `forward` | Offline throughput, a single batch, cold start, the pure model step |
+| GuideLLM | Recommended by the vLLM documentation for production servers. Sweeps, reports, any OpenAI-compatible endpoint |
+| `python -m sglang.benchmark.server_traffic` | Works with SGLang, vLLM, TensorRT-LLM, and others. Shared-prefix, agentic, and Mooncake traces, steady-state window |
+| AIPerf (NVIDIA) | Successor of GenAI-Perf. Trace replay, the basis of InferenceX's agent test |
+
+A complete example with vLLM:
+
+```bash
+vllm bench serve --backend openai-chat --endpoint /v1/chat/completions \
+  --base-url http://server:8000 --model my-model \
+  --dataset-name sharegpt --dataset-path traffic.json \
+  --num-prompts 10000 --request-rate 10 --burstiness 0.5 \
+  --num-warmups 50 --seed 1 \
+  --percentile-metrics ttft,tpot,itl,e2el --metric-percentiles 50,95,99 \
+  --goodput ttft:2000 tpot:50 \
+  --save-result --metadata version=0.36.0 gpu=4xH100
+```
+
+And a sweep over workload levels:
+
+```bash
+vllm bench sweep serve_workload \
+  --serve-cmd 'vllm serve my-model' \
+  --bench-cmd 'vllm bench serve --model my-model --dataset-name random --num-prompts 2000' \
+  --workload-var max_concurrency --output-dir results --experiment-name first
+```
+
+**The client can be the bottleneck.** A single Python process handles some hundred to a few thousand streams. If the measured TTFT at low load is much higher than the server's own metric `vllm:time_to_first_token_seconds`, the client or the network is slow. Run the client on another machine than the server, but in the same network zone. SGLang's tool has a client written in Rust for high rates (`--rust-client`).
+
+### 16.1 Reading the output
+
+A result of `vllm bench serve` looks like this (shortened, with the simulated values of §6 at a rate of 10):
+
+```
+Successful requests:                     12000
+Failed requests:                         0
+Benchmark duration (s):                  1271.07
+Request throughput (req/s):              9.44
+Output token throughput (tok/s):         2816.42
+Peak concurrent requests:                171
+Mean TTFT (ms):                          275.31
+P95 TTFT (ms):                           871.28
+P95 TPOT (ms):                           49.62
+```
+
+Read it in this order. *Failed requests:* if there are any, stop here. *Achieved rate against requested rate:* 9.44 for 10 is fine, because the test includes the time in which the last requests drain. 9.44 for 14 would mean that the server is overloaded and all latencies depend on the test's duration. *Peak concurrency:* did it reach a limit, of the server or of the client? Only then the latencies. The mean TTFT is there out of habit.
+
+---
+
+## 17. Data Sets and Traces
+
+**ShareGPT,** the classic, consists of conversations from early 2023. Prompts average a few hundred tokens. It resembles neither today's system prompts of several thousand tokens nor reasoning nor agents. Use it for comparisons with older results and not for planning.
+
+**Random tokens** give full control and defeat the cache. Watch two traps. Random tokens may decode and re-encode to a different number of tokens. And speculative decoding accepts almost nothing on random text, which makes it look useless.
+
+**Generated shared prefixes** (`generated-shared-prefix` in SGLang, `prefix_repetition` in vLLM) allow you to set the hit rate.
+
+**Traces** contain arrival times, lengths, and prefix hashes of real traffic without its content. BurstGPT and the Mooncake traces are public. Since 2026, there are traces of coding agents. InferenceX's agent scenario, for instance, replays sessions with a median input of about 142,000 tokens and outputs of a few hundred, including pauses between turns and parallel sub-agents.
+
+**The best data set is your own log.** Record for each request: timestamp, session, number of input and output tokens, and a chained hash per block of 512 tokens. This contains no text, and it is enough to reproduce load, caching, and routing exactly. One day of traffic from each season of your business is worth more than any public data set.
+
+---
+
+## 18. A Benchmark Protocol
+
+1. **Write down the question.** "Which of two configurations serves our chat traffic at lower cost within the SLO?" A benchmark without a question produces numbers without meaning.
+2. **Fix the environment:** versions of engine, driver, and CUDA, GPU model, clocks and power limits, all options, the model's revision, quantization.
+3. **Check correctness first.** Run a small evaluation. A misconfigured model that generates garbage may be very fast.
+4. **Warm up** until compilation and first allocations are done.
+5. **Reset or prepare the cache** deliberately. Between runs, call `/reset_prefix_cache` (vLLM, developer mode) or `/flush_cache` (SGLang). If your production has warm caches, fill them in the same way for each run.
+6. **Control the output length.** With `--ignore-eos` and lengths from a distribution, runs become comparable. Without it, a different quantization might simply produce shorter answers and appear faster.
+7. **Sweep the load** from light to overloaded. Never test a single point.
+8. **Run long enough and repeat** (§14).
+9. **Record server metrics too:** batch size, KV usage, hit rate, preemptions, queue length. They explain the client's numbers.
+10. **Archive everything,** including raw per-request data. Questions come up later.
+
+### 18.1 Performance and quality together
+
+Several options trade quality for speed: quantized weights, quantized KV, lossy speculation, sparse attention budgets, and shorter reasoning. A performance table without a quality column invites bad decisions. A practical procedure:
+
+1. **Choose three evaluations:** one that resembles your task, one with long contexts, and one with exact answers, such as mathematics or code with tests. Together they should run within an hour.
+2. **Measure the noise first.** Run the baseline three times. With 500 questions and an accuracy of 80%, the standard error is `√(0.8 · 0.2 / 500) = 1.8` percentage points. Differences below about 5 points between two *independent* runs mean nothing at this size. Use more questions, or compare question by question.
+3. **Evaluate through the real server** with the same options as in production, including caching and speculation. Bugs in templates and parsers are found this way as well.
+4. **Report pairs:** goodput and score. An option that raises goodput by 60% and lowers the long-context score by 3 points may be right for chat and wrong for contracts.
+5. **Look at 20 outputs yourself.** Repetition, wrong languages, or broken formatting are obvious to a reader and can be invisible in a score.
+
+---
+
+## 19. Common Mistakes
+
+| Mistake | Effect |
+|---|---|
+| Testing with infinite rate only | You see throughput and learn nothing about latency |
+| Reporting averages | The tail is invisible |
+| Test of one minute | Noise, and too optimistic (§14) |
+| Repeating the same prompts | You measure the cache |
+| Comparing engines with different defaults | You compare configurations. Budgets, caching, and KV precision differ |
+| Different output lengths | TPOT and throughput are not comparable |
+| Counting input tokens as throughput without saying so | Impressive and misleading, especially with cache hits |
+| Client on the server machine | Both compete for the CPU |
+| Ignoring failures | Rejected or timed-out requests often disappear from latency statistics. An overloaded server that rejects half of the requests looks fast |
+| Comparing a system with 8 GPUs with one of 72 | Always divide by GPUs, by power, or by cost |
+| Choosing the best of many runs | Selection bias |
+
+---
+
+## 20. Reading Published Results
+
+**MLPerf Inference** is the most formal comparison. Rules, accuracy targets, and review are strict. Version 6.1 appeared in September 2026 with 30 submitters. It includes DeepSeek-R1 and gpt-oss-120b, among others, in *offline*, *server*, and *interactive* scenarios, and new agentic tests. Submissions are tuned by vendors for months, which tells you what is possible and not what you will get on the first day.
+
+**InferenceX** (from SemiAnalysis, formerly InferenceMAX) runs open-source engines on many systems continuously and publishes the configurations. It shows complete curves, throughput per GPU against interactivity, and since 2026 an agentic scenario that replays recorded coding sessions. For practitioners, it is the most useful public source, because one can look up the exact command.
+
+**Blog posts of vendors and projects** are written to show a strength. This is legitimate, and they often contain valuable details. Ask of each:
+
+- Which workload, and does it resemble mine?
+- Which point on the curve? "Up to" refers to the best one.
+- Which baseline, which version, which options?
+- Per GPU, per watt, per dollar, or per system?
+- Was quality checked?
+- Is the hit rate stated?
+
+**A quick plausibility test.** Compute the bound from File 01: `bandwidth / bytes per step` for decoding and `FLOPS / operations per token` for prefill. Claims above it rely on caching, speculation, or a mistake. For example, a 70B model in FP8 on one H200 can perform at most `4.8 TB/s / 70 GB = 69` steps per second. A claim of 150 tokens per second for a *single user* requires speculative decoding.
+
+---
+
+## 21. Comparing Engines Fairly
+
+If you want to choose between vLLM and SGLang for your service:
+
+1. Use the current release of both, with the container images of the projects.
+2. Give each *half a day of tuning by the same person*, with the same goal, and record the options.
+3. Match what must be equal: weights, quantization, KV precision, maximum length, number of GPUs.
+4. Let differ what is a matter of design: scheduler, backends, budgets.
+5. Compare *curves* and not points. The curves may cross.
+6. Test with your traffic, at your hit rate, including the router if you use several replicas.
+7. Include what does not appear in performance figures: startup time, features, stability during a week of load, quality of error messages, the ability of your team to read the code.
+
+Expect differences of 0 to 30% in either direction, which change with every release. If a factor of two appears, something is misconfigured. *Most teams should therefore choose by features and experience, and repeat the comparison once or twice a year.*
+
+---
+
+## 22. Tuning: the Order of Work
+
+Improvements differ by orders of magnitude. Work from the largest lever to the smallest.
+
+| Step | Typical gain | Effort |
+|---|---|---|
+| 1. Correct configuration (nothing absurd, graphs active, right quantization) | up to several times | Hours |
+| 2. Prompt order and cache hit rate | 1.5–4× with shared content | Hours to days |
+| 3. Routing between replicas | 1.2–2× | Days |
+| 4. Smaller or sparser model, better quantization | 1.5–4× | Weeks, with evaluation |
+| 5. Batch limits matched to the SLO | 1.1–1.5× | Hours |
+| 6. Speculative decoding | 1.3–2.5× in latency, at low to medium load | Days |
+| 7. Parallel layout (TP, DP, EP) | 1.1–2× | Days |
+| 8. Disaggregation | Better tails, 1.0–2× goodput for large deployments | Weeks |
+| 9. Kernels and backends | 1.0–1.3× | Hours to try |
+
+**The method for each step:** state a hypothesis with an expected size ("a hit rate of 60% should halve prefill and raise capacity to 15 per second"), change one thing, measure under load, compare with the expectation, keep or revert, and write it down. If the result differs from the expectation, find out why before you continue. The difference is where you learn something.
+
+---
+
+## 23. vLLM Options That Matter
+
+| Option | Default | Raise it when | Lower it when |
+|---|---|---|---|
+| `--max-num-batched-tokens` | 2,048 to 16,384 by hardware | TTFT is high and gaps are acceptable | Pauses are too long |
+| `--max-num-seqs` | 256 or 1,024 for servers | A queue exists although KV is free | TPOT exceeds the target |
+| `--gpu-memory-utilization` | 1.0 with the extensible cache on CUDA and ROCm, 0.92 otherwise | – | Other processes need the GPU |
+| `--kv-cache-dtype` | from the checkpoint | – | Use `fp8` if quality tests pass |
+| `--max-model-len` | from the model | – | Your requests are shorter, to protect against outliers |
+| `--max-num-queued-reqs` | off | – | Set it to reject early under overload (File 04 §16) |
+| `--long-prefill-token-threshold` | 0 | Short prompts wait behind long ones | |
+| `--speculative-config` | off | Latency matters and the load is moderate | At saturation |
+| `-O2` | default | | `-O0` or `--enforce-eager` for debugging |
+
+**No longer available:** `--swap-space`, `--num-scheduler-steps`, `--speculative-model`, and other options from the V0 era. If a guide mentions them, it is outdated, and its other advice probably is too.
+
+A typical start for a chat service on 4 H100:
+
+```bash
+vllm serve $MODEL --tensor-parallel-size 4 --kv-cache-dtype fp8 \
+  --max-num-batched-tokens 4096 --max-num-queued-reqs 200
+```
+
+Then measure the load curve and change only what the data suggest.
+
+---
+
+## 24. SGLang Options That Matter
+
+| Option | Role |
+|---|---|
+| `--mem-fraction-static` | Weights plus KV pool. Raise until 5 to 8 GB remain free |
+| `--schedule-conservativeness` | Below 1 if token usage stays low with a queue, above 1 if requests are retracted often |
+| `--chunked-prefill-size`, `--enable-mixed-chunk`, `--prefill-decode-interval` | Smoothness of streams (File 09 §9) |
+| `--max-running-requests` | Upper bound for TPOT |
+| `--cuda-graph-max-bs-decode` | At least the largest batch |
+| `--kv-cache-dtype` | FP8 doubles the capacity |
+| `--schedule-policy` | `fcfs` for services, `lpm` for batch jobs with shared prefixes |
+| `--enable-hicache` | When the working set exceeds GPU memory (File 08 §20) |
+
+File 09 §35 contains two complete recipes. The log lines described in File 09 §32 replace a profiler in most cases.
+
+---
+
+## 25. Case 1: A Chat Service
+
+*Traffic:* 6 requests per second on average at noon, bursts to 9, prompts of 2,000 tokens with a system prompt of 800, conversations of 5 turns, 300 output tokens. *SLO:* TTFT P95 of 2 s, TPOT P95 of 50 ms. *Hardware:* replicas with 4 H100.
+
+**Baseline.** One replica, no attention to caching. The curve of §6 applies: 9.4 good requests per second at the most. With bursts of CV 2, the usable rate is about 8. Two replicas are needed for peaks and for the failure of one.
+
+**Step 1: the prompt.** The system prompt began with the date and the user's name. After moving both behind the fixed text, 800 of 2,000 tokens are shared by everyone, and the history of a conversation is reused as well. The hit rate rises to 55%.
+
+**Step 2: routing.** With two replicas and random routing, a follow-up turn finds its history with a probability of one half. Session affinity restores the full effect.
+
+**Result.** The simulator predicts for a hit rate of 50% more than 15 good requests per second per replica. One replica could now carry the load. Two remain for availability, at a comfortable utilization of 25%, and the *next* doubling of traffic requires no new hardware.
+
+**What was not done:** no change of token budget, attention backend, or scheduler. They would have brought a few percent at best.
+
+---
+
+## 26. Case 2: Retrieval and Summaries
+
+*Traffic:* prompts of 6,000 tokens, answers of 200, hit rate zero at the beginning.
+
+The table in §15 shows 2.8 good requests per second. The cost per request, by the calculation of §7, is `150 ms prefill + 20 ms KV + 9 ms shared`. Prefill makes up 84%.
+
+**What helps:** everything that reduces prefill. Put instructions first and documents in a stable order (File 08 §32), and cache frequent documents on the host (HiCache or a connector). Rank and send *three* good passages instead of ten mediocre ones, which halves the prompt and often improves answers. Choose hardware with high compute, since B200 with FP4 has about four times the prefill speed of H100 with FP8.
+
+**What does not help:** speculative decoding, KV quantization, higher memory bandwidth. They accelerate the 16%.
+
+**A trap.** In this workload, TPOT looks bad at P95, 55 ms even at 3 requests per second. The reason is not decoding but the prefill of others in the same steps. Lowering the token budget improves TPOT and destroys TTFT. For large installations, separate prefill servers are the clean solution (File 15).
+
+---
+
+## 27. Case 3: Reasoning and Agents
+
+**Reasoning:** prompts of 1,000 and outputs of 3,000 tokens. Prefill is 25 ms per request, but a request occupies a slot for 3,000 steps. The server handles 2.5 requests per second with more than 6,000 output tokens per second and a TPOT of 21 ms, without having reached its limit.
+
+- *Users wait for the end of thinking:* `3,000 · 21 ms = 63 s`. TPOT is everything. Speculative decoding with a factor of two saves half a minute.
+- *KV grows during the request.* The pool is filled by outputs, not by prompts, and admission must anticipate this (File 09 §10).
+- *Bandwidth is the relevant hardware property.*
+
+**Agents:** prompts of 20,000 tokens, outputs of 400, dozens of turns. At a hit rate of 60%, the server manages 1.5 good requests per second. At 95%, more than 3, with a TTFT of 0.1 s. In this workload, *cache residency is the entire problem*: sessions must return to the same replica, and their KV must survive the tool call. Everything else is secondary.
+
+**Mixed traffic.** If all three types share one server, the RAG prompts disturb the TPOT of reasoning, and reasoning fills the memory that agents need for their caches. With enough traffic, give each type its own pool of replicas with its own options. With little traffic, use priorities.
+
+### 27.1 Case 4: offline batch
+
+*Task:* classify 10 million documents of 1,500 tokens with a prompt of 500 and an answer of 5 tokens, on eight H200 with an 8B model.
+
+Latency is irrelevant, and prefill is nearly everything. An H200 in FP8 with 2 PFLOPS at 60% efficiency processes `1.2 · 10¹⁵ / (2 · 8 · 10⁹) = 75,000` prompt tokens per second.
+
+```
+Uncached:   10⁷ · 2,000 / (8 · 75,000)  = 33,000 s  =  9.3 h
+With the 500-token prompt cached:  1,500 tokens   =  6.9 h
+```
+
+- **One engine per GPU,** no tensor parallelism (§28).
+- **A large token budget,** 32,000 or more, since pauses do not matter.
+- **Prompt first, document last,** so that the instruction is shared.
+- **Limit the answer** to a choice from a list (File 08 §24). With one token instead of five, decoding steps disappear almost completely.
+- **Keep the queue filled.** The offline `LLM` class does this by itself.
+- **Checkpoint progress** every few thousand documents, because in seven hours something may fail.
+
+The most effective step may lie elsewhere: a smaller model, tested on 1,000 labelled examples, could be sufficient and four times faster.
+
+---
+
+## 28. Scaling Across GPUs
+
+**Scaling efficiency** is `throughput(N) / (N · throughput(1))`. Compare at equal latency and not at equal batch size.
+
+For the running example, the terms of §4 change with the TP degree:
+
+| | TP=4 | TP=8 |
+|---|---|---|
+| Reading weights | 7 ms | 3.5 ms |
+| Communication and small kernels | 5 ms | 5.5 ms |
+| `a` (KV) | 1.63 · 10⁻⁵ | 0.8 · 10⁻⁵ |
+| `b` (prefill) | 0.025 ms | 0.014 ms |
+| Pool | 1.27 M tokens | 3.0 M tokens |
+
+By the formula of §7, one TP=8 replica costs `28 + 5 + 9 · 300 / 256 = 44 ms` per request: 23 requests per second. Two TP=4 replicas reach `2 · 13.4 = 27`. *At saturation, two small replicas win by 17%.* At low load, the large replica answers with a TPOT of 9 instead of 12 ms.
+
+The general rule: the lowest TP degree at which the model fits with enough KV memory gives the best throughput, and higher degrees buy latency. Exceptions are MoE models, where expert parallelism improves both (File 05 §15), and cases in which the smaller replica has too little memory left for KV.
+
+**When scaling disappoints,** look at: communication over PCIe instead of NVLink, uneven placement of experts, the CPU as a common bottleneck of all ranks, and a client that cannot generate more load.
+
+---
+
+## 29. From Benchmark to Number of GPUs
+
+**The steps, with numbers:**
+
+1. **Peak demand.** 1.5 million requests per day, 40% of them within 4 hours: `600,000 / 14,400 s = 42` requests per second. Within the hour, peaks are 1.3 times higher: 55.
+2. **Capacity per replica** at the SLO, from your own load curve with realistic bursts: 9 requests per second.
+3. **Raw number.** `55 / 9 = 6.1`, so 7 replicas.
+4. **Headroom for imbalance and bursts.** Plan for 75% utilization: `55 / (9 · 0.75) = 8.1`, so 9.
+5. **Failure.** One replica may fail, and one may be in an update: 11.
+6. **Growth** until the next delivery of hardware: +30%: 14 to 15 replicas of 4 GPUs.
+
+From 7 to 15: *the difference between a benchmark and reality is a factor of two.* Whoever presents only the first figure will be asked unpleasant questions later. Whoever presents only the last one will be asked them immediately. Present the steps.
+
+**The night.** At 3 a.m., the demand is 5 requests per second, and 14 of 15 replicas are idle. Fill them with batch work, scale down, or accept it. This decision affects the cost per token more than most technical optimizations (§30).
+
+---
+
+## 30. Cost Per Token
+
+```
+cost per million output tokens = price per hour / (tokens per hour) · 10⁶
+```
+
+A replica with 4 H100 at $3.00 per GPU and hour costs $12 per hour. In the chat case:
+
+| Assumption | Output tokens/s | $ per million output tokens |
+|---|---|---|
+| Maximum throughput (cliff) | 3,690 | $0.90 |
+| Maximum goodput | 2,820 | $1.18 |
+| At 75% of that, during the peak | 2,100 | $1.59 |
+| Average over the day at 40% of peak use | 850 | $3.92 |
+| With a hit rate of 50%, same average use of a fleet reduced to 60% | 1,400 | $2.38 |
+
+The figure at the top appears in presentations, and the one near the bottom on the invoice. **Utilization over the day is the largest factor,** followed by cache hits.
+
+*Input and output.* Providers charge separately. By the cost calculation of §7, a request consumes 50 ms for 2,000 input tokens and 25 ms for 300 output tokens. An output token is then `(25/300) / (50/2,000) = 3.3` times as expensive as an input token, which roughly agrees with common price lists. A cached input token costs almost nothing in computation. Providers charge a tenth or less for it.
+
+File 20 continues with the economics of the market.
+
+### 30.1 Tokens per watt
+
+Where power and not hardware is scarce, the denominator changes. Four H100 with their share of the server draw about 4 kW under load. At 2,820 output tokens per second, this is `4,000 / 2,820 = 1.4` joules per output token, or 0.39 kWh per million. At $0.10 per kWh, energy costs $0.04 per million tokens, 3% of the total. Energy is not a cost problem at the level of a single service. It is a *capacity* problem for data centers with a fixed grid connection, and there, the engineer who raises tokens per watt by 30% has built a third of a new data center.
+
+Lowering the power limit is an easy lever. Decoding is limited by memory, and a GPU at 70% of its power often keeps more than 90% of its decode speed. Prefill suffers more. Measure both before you decide.
+
+---
+
+## 31. Finding a Bottleneck
+
+The following questions lead to the cause in most cases. The first "yes" decides.
+
+1. **Is the client limited?** Compare TTFT measured by the client with the server's metric.
+2. **Is there a queue?** (`vllm:num_requests_waiting`, `sglang:num_queue_reqs`)
+   - *with KV full:* memory limits. Shorter contexts, KV compression, more GPUs.
+   - *with KV not full:* a limit is set too low, or admission is too careful (File 09 §32).
+3. **Is the GPU idle between steps?** CPU limit: more tokenizer processes, faster cores, longer streaming interval.
+4. **Do steps take longer than the estimate from §4?** Kernel, communication, or graph problem (File 10 §27).
+5. **Do steps match the estimate?** Then the server works as it should. Improve the workload (hit rate, lengths) or the hardware.
+
+In our experience, answer 5 is more frequent than people expect, and it is good news: the remaining options are few and clear.
+
+### 31.1 An investigation from start to finish
+
+*(Constructed from typical elements.)* On Tuesday, the P95 of TTFT rises from 0.8 to 4 seconds. The number of requests is unchanged.
+
+**10:05.** The dashboard shows a waiting queue and KV usage of 0.97, with preemptions since 09:40. So memory is the limit. (Question 2 of the list.)
+
+**10:10.** Running requests are fewer than usual, 90 instead of 130. If fewer requests fill the memory, each must be longer. The panel with token counts confirms it: the average prompt has risen from 2,000 to 3,400 tokens.
+
+**10:20.** Grouped by API key, one customer sends 6% of the requests and 45% of the prompt tokens. Their prompts have 28,000 tokens. The hit rate for this key is zero.
+
+**10:30.** The customer has released a new version, which adds the complete product catalog to each prompt, *after* a line with the current time. Therefore nothing is cached.
+
+**10:35, immediate measure.** A token limit per minute for this key and lower priority. TTFT returns to normal within two minutes.
+
+**Next day, permanent solution.** The customer moves the time to the end. Their hit rate rises to 96%, and they consume less capacity than before the release, although they send the entire catalog. A new alert reports keys with many tokens and a low hit rate.
+
+Not a single engine option was changed. The investigation took half an hour because the necessary metrics, including tokens *per key*, existed. That is the real lesson.
+
+---
+
+## 32. Production Monitoring
+
+**One dashboard per service with these panels:**
+
+| Panel | Metrics (vLLM names) | Look for |
+|---|---|---|
+| Latency | `time_to_first_token_seconds`, `inter_token_latency_seconds`, `e2e_request_latency_seconds` | P50 and P95 against the SLO |
+| Load | `num_requests_running`, `num_requests_waiting` | Growing queues |
+| Memory | `kv_cache_usage_perc`, `num_preemptions` | Preemptions above zero for long |
+| Cache | `prefix_cache_hits` / `prefix_cache_queries` | Sudden drops |
+| Tokens | `prompt_tokens`, `generation_tokens` | Changes in the mixture |
+| Outcome | Finish reasons, HTTP errors, rejections | `length`, 5xx |
+| Hardware | Temperature, clocks, memory errors, NVLink errors | One GPU unlike the others |
+
+**Useful alerts:** TTFT P95 above the SLO for 5 minutes, queue longer than one replica can process within the SLO, error rate above 1%, hit rate below half of the usual value, a replica without completed requests although it has running ones.
+
+**Useless alerts:** GPU utilization above 90% (this is the goal), KV usage above 90% *without* preemption (the cache does its job).
+
+**Watch the traffic too.** Most incidents called "the model has become slow" are changes in the traffic: a new client with prompts of 30,000 tokens, a template that breaks caching, an agent in an endless loop.
+
+---
+
+## 33. Regression Tests
+
+Performance decays unnoticed: 3% by an update here, 5% by a new option there. A small automatic test prevents this.
+
+- **Two or three fixed scenarios** that represent your service, such as light load, 80% of capacity, and offline throughput.
+- **Fixed hardware.** Results from different machines are not comparable.
+- **Thresholds from the measured spread.** If ten runs of the same version vary by ±2%, alert at 5%.
+- **Quality in the same pipeline:** a small evaluation that takes a few minutes.
+- **Startup time,** which grows unnoticed as well.
+- **Before each upgrade** of the engine, compare old and new with the scenarios, then with a share of live traffic (File 19).
+
+Keep the results as a time series. The question "since when?" is then answered in a minute.
+
+---
+
+## 34. Tuning Myths
+
+**"GPU utilization is at 100%, so we need more GPUs."** The value only says that something is running (File 10 §27).
+
+**"More concurrency is always better."** Up to the point where TPOT leaves the SLO (§10).
+
+**"Batch size 1 shows the true speed of the engine."** It shows the speed of the hardware's memory. Engines differ under load.
+
+**"Our P99 is bad, so we must reduce the batch."** Look first at who the slowest 1% are. Often they are requests with very long prompts, for which the value is normal. Evaluate latency *by length class*.
+
+**"FP8 will make it twice as fast."** Prefill: up to a factor of two. Decoding: the share of weight reading is halved. KV reading and communication remain.
+
+**"The benchmark shows 3,700 tokens per second, but our service only delivers 900."** Both can be true for the same configuration. The benchmark keeps the server full. Your users do not (§30).
+
+**"A P99 of 60 ms ITL is caused by slow decoding."** Usually it is caused by prefill of other requests in the same step. Compare with the token budget: `12 + 2,048 · 0.025 = 63 ms`. If the P99 matches this value, the budget is the lever.
+
+**"We need the newest engine version."** You need a *tested* version. Upgrade regularly, for example every six to eight weeks, and not on the day of a release.
+
+**"The average prompt has 2,000 tokens, so we plan for 2,000."** Half of the prompt tokens may come from the longest 10% of requests. With the log-normal distribution of §5, the top 10% contribute 39%.
+
+### 34.1 A reference card
+
+| To find | Do this |
+|---|---|
+| The lower bound of TPOT | One request, long output |
+| Prefill speed | One long random prompt, one output token |
+| Maximum throughput | Closed loop with growing concurrency until it stops rising |
+| Goodput capacity | Open loop, rate in steps of 10%, 15 minutes each, SLO evaluated |
+| Sensitivity to bursts | The same at 80% of capacity, with CV 1, 2, 3 |
+| Effect of caching | The same traffic with and without `--no-enable-prefix-caching` or `--disable-radix-cache` |
+| Cost of an option | Pairs of runs with equal seeds at 80% of capacity |
+| Behaviour under overload | Rate at 150% of capacity for 10 minutes, then normal load: how long until recovery? |
+| Cold start | Time from starting the container to the first good answer, with an empty and a full compile cache |
+| Stability | 24 hours at 70% with real traffic; compare the first and last hour, and memory use |
+
+The last three are omitted most often and cause most surprises. A server that needs 20 minutes to recover from a two-minute burst has a queue that is too long. A server whose memory grows by 1 GB per hour will fail on a weekend.
+
+---
+
+## 35. Exercises With the Simulator
+
+The simulator is meant to be changed. Some suggestions, with results you can expect:
+
+1. **B200 instead of H100.** Assume FP4 weights as well: set `per_prefill` to a third, `per_kv` and `fixed` to 45%, `kv_cap` to 3 million, and `max_seqs` to 1,024. Goodput rises from 9.4 to about 30 requests per second.
+2. **Priority for short prompts.** Sort the waiting list by prompt length. At 11 requests per second, TTFT P95 falls from 1.1 to 0.7 s. Goodput does not change, because TPOT is what limits it. Find a workload in which long prompts starve.
+3. **Rejecting.** Reproduce the table of §10.1. First reject without a batch limit, and see that it does not help.
+4. **Two replicas** with random, round-robin, and least-loaded routing. The difference is largest with bursty traffic.
+5. **Disaggregation.** One process for prefill, one for decoding. Compare with two mixed replicas at equal hardware (File 15 does this).
+6. **Your own trace.** Replace the generated arrays with recorded ones. Calibrate the four parameters with three measurements, and compare the prediction with reality. If they agree within 10 to 15%, you have a planning tool.
+
+---
+
+## 36. Frequently Asked Questions
+
+**How large is the error of the simple model in §4?** Expect deviations of 10 to 20% in the working range if the parameters were measured on the same system. Near the cliff, real systems break a little earlier, because of preemptions, CPU time, and imbalance between GPUs. For *comparisons* of configurations, the errors largely cancel out.
+
+**Should I tune for the average hour or the peak hour?** For the peak, since this is when the SLO is in danger and hardware is decided. In quiet hours, nearly every configuration is good enough. An exception is batch work at night, which may run with entirely different options on the same machines.
+
+**Which is more important, TTFT or TPOT?** For chat, both matter until they are good enough, then neither. For agents and reasoning, end-to-end latency, which TPOT dominates.
+
+**What utilization should I aim for?** 60 to 80% of the measured goodput capacity during the peak. Small deployments need more reserve than large ones (§8).
+
+**Why is the first request after a pause slow?** CPU frequency scaling, a cold prefix cache, sometimes an idle GPU clock. Send a small request every few seconds if this matters.
+
+**How do I benchmark a multi-tenant service with LoRA?** Use the real distribution of adapters. A test with one adapter hides the switching costs (File 18).
+
+**Do results from a small model transfer to a large one?** Methods, yes. Bottlenecks, no: small models are limited by the CPU and launches, large ones by bandwidth and communication.
+
+**How do I test conversations with several turns?** Each virtual user must wait for the answer, add it to the history, pause for a realistic time, and send the next turn. vLLM's repository contains such a client (`benchmarks/multi_turn`), and SGLang's benchmark offers it for shared-prefix and agentic data (`--gsp-num-turns`). The *pauses* are essential. Without them, the cache never has to retain anything, and hit rates look far too good.
+
+**Should latency be measured at the client or the server?** Both. The client sees what users see, including the network and the gateway. The server's histograms cover all requests, not only those of the test. A growing gap between the two points to the gateway or to CPU limits in the front.
+
+**How should I treat very long requests in the statistics?** Report latency by classes of prompt length, for example below 2,000, up to 10,000, and above. A single SLO for all is unfair in both directions. Some services use a target that grows with the length, such as `1 s + 0.05 ms per uncached token`.
+
+**What do I do if two metrics move in opposite directions?** Ask which of them the SLO contains and which one is binding. An improvement of a metric that already meets its target has no value. A deterioration that stays within the target has no cost.
+
+**Is a synthetic test enough for a purchase decision?** It is a first filter. Before you buy, rent the system for a week, and replay your traffic on it.
+
+**Who should run the benchmarks?** The people who operate the service, with the application developers at the table. Developers know which requests are typical and which latency is acceptable, and operators know what the hardware does. A benchmark made by only one of the two groups usually answers a question that the other never asked. An hour together at the beginning saves a week later.
+
+**How do I compare against a commercial API?** Measure TTFT, TPOT, and price at your lengths, several times a day for a week, because the load of providers varies. Include cached input prices, since they matter most for agents.
+
+---
+
+## 37. Key Takeaways
+
+1. **Goodput is the goal.** Throughput and latency alone mislead.
+2. **Every server has a cliff.** Know where it is, and keep away from it.
+3. **Three measurements and one formula predict capacity** to within a few percent.
+4. **Load shapes everything.** Bursts, long tails, and hit rates change results by factors, options by percentages.
+5. **Test in an open loop, long enough, with your own lengths,** and repeat.
+6. **Tune in the order of the levers:** configuration, cache, routing, model, limits, and only then kernels.
+7. **Double the benchmark's number of GPUs** for reality, and show why.
+8. **Utilization over the day determines the cost.**
+
+---
+
+## 38. Source Pointers
+
+- **vLLM:** `docs/benchmarking/` (CLI, sweeps, dashboard), `docs/configuration/optimization.md`, `benchmarks/auto_tune/`, `vllm/benchmarks/`.
+- **SGLang:** `sglang/benchmark/`, documentation on server traffic, benchmarking and profiling, hyperparameter tuning, and the simulator.
+- **Other tools:** GuideLLM (`vllm-project/guidellm`), AIPerf (`ai-dynamo/aiperf`).
+- **Public results:** MLPerf Inference (mlcommons.org), InferenceX (inferencex.semianalysis.com).
+- **Papers:** Orca (OSDI 2022), Sarathi-Serve (arXiv 2403.02310) and DistServe (arXiv 2401.09670) for goodput and interference.
+- **In this database:** File 01 for bounds, File 04 for scheduling, File 09 for logs and recipes, File 10 for kernels, File 15 for disaggregation, File 19 for operations, File 20 for the market.
