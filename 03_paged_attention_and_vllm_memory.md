@@ -977,6 +977,9 @@ When a deployment runs out of KV memory, work through these in order. Each is ch
 7. **Limit what enters.** Lower `--max-num-seqs`, cap `max_tokens`, or use queue limits so that overload produces fast rejections instead of thrashing (File 04).
 8. **Add GPUs**, by more replicas if the model fits comfortably, or a wider TP or EP layout if weights take most of the memory.
 
+**A drill for the on-call engineer.** Once per quarter, fill a test server until preemptions begin, and practise the checklist above on it. People who have seen the metrics of a full cache in calm conditions recognize them at three in the morning. Note the values at which latency began to suffer. They are the best basis for alert thresholds, and better than any general recommendation, because they contain your model, your lengths, and your hardware.
+
+
 ---
 
 ## 28. Correctness Edge Cases

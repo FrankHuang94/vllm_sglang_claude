@@ -342,6 +342,9 @@ vllm serve <model> --speculative-config '{"method": "eagle3", "model": "<draft>"
 - **过期的编译缓存。** 它以版本和配置为键，所以很少见；但如果修改本地代码后行为无法解释，请清空 `VLLM_CACHE_ROOT`。
 - **旧参数。** `--rope-scaling` 变为 `--hf-overrides`；`--speculative-model` 变为 `--speculative-config`；`VLLM_ATTENTION_BACKEND` 变为 `--attention-backend`。
 
+**轻信下载内容。** 请在部署文件中记录 checkpoint 的修订哈希。仓库会变化，被悄悄更新的模板或量化配置很难追查。
+
+
 ---
 
 ## 17. 一次前向计算的走查

@@ -986,6 +986,9 @@ SGLang was first with a public reproduction of DeepSeek-scale EP, and its recipe
 
 **What does a tensor-parallel group do when one GPU is slightly slower?** It runs at the speed of the slowest. Thermal throttling of one GPU slows the whole group. Monitor clocks per GPU, not only averages.
 
+**How do I verify that NVLink is really used?** `nvidia-smi topo -m` shows the connection between each pair of GPUs, and `nvidia-smi nvlink --status` the state of each link. Then measure: an all-reduce of 1 GB between two GPUs should come close to the link's bandwidth. If the result is 20 to 50 GB/s, traffic runs over PCIe, often because a container lacks shared memory or a virtualization layer hides the links. This check takes five minutes and belongs into the acceptance test of every new node, together with a bandwidth test of each network card. A single slow link among 72 GPUs slows down every step of the whole deployment, and nothing in the engine's own metrics points to it directly.
+
+
 ---
 
 ## 31. Key Takeaways

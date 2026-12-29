@@ -367,6 +367,9 @@ Some tokens produce no event. A token that ends in the middle of a UTF-8 charact
 | 503 under load | Queue limits do their job; scale out or raise them deliberately |
 | 400 for a schema | Unsupported JSON-schema feature; simplify it |
 
+**Clients see errors during deployments.** The old replica stopped accepting before the balancer noticed. Keep serving for some seconds after it reports "not ready" (File 19).
+
+
 ---
 
 ## 17. Key Takeaways

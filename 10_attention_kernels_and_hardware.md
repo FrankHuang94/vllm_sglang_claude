@@ -1,626 +1,922 @@
-# Attention Kernels, CUDA Optimization, and Hardware Backends
+# Attention Kernels, GPU Optimization, and Hardware Backends
 
-> **PRIMARY reference file.** This file descends to the GPU itself: the FlashAttention family (FA-1/2/3), paged-attention kernels (vLLM native and FlashInfer), the H100 (Hopper) and MI300X (CDNA3) architectures for inference, Triton kernel development, multi-GPU attention with tensor parallelism, and CUDA profiling for inference engineers. It is the kernel layer beneath both engines' architectures (Files 03–09). Prerequisites: File 02 (attention math, §3), File 03 (paged KV), File 05 (TP/collectives).
+> **Audience & scope:** A PRIMARY reference on the lowest software layer: what the kernels of an inference engine compute, which hardware resource limits each of them, how the best implementations work, and how vLLM and SGLang choose between them. Covers attention (dense, MLA, sparse, recurrent), matrix multiplication (dense, quantized, MoE), communication and sampling kernels, programming models, AMD, numerics, and profiling.
+>
+> **Checked against:** vLLM 0.36.0 and SGLang 1.0.1 source, the FlashAttention papers 1 to 4, the FlashInfer paper, the FlashMLA and DeepGEMM repositories, NVIDIA's Hopper architecture description, and AMD's ROCm specification tables. Last revised 2026-12-29.
 
 ---
 
 ## Table of Contents
 
-1. The Attention IO Problem
-2. FlashAttention: Tiling and Online Softmax
-3. FlashAttention-2
-4. FlashAttention-3 (Hopper)
-5. Paged Attention Kernels (vLLM native)
-6. FlashInfer
-7. H100 / Hopper Architecture for Inference
-8. AMD ROCm and MI300X
-9. Triton Kernel Development
-10. Fused Kernels
-11. Multi-GPU Attention with Tensor Parallelism
-12. CUDA Profiling for Inference
+- 1. How a GPU Executes a Kernel
+- 2. The Memory Hierarchy
+- 3. Rooflines Inside the Chip
+- 4. The I/O Problem of Attention
+- 5. FlashAttention
+- 6. FlashAttention-2: Better Division of Labour
+- 7. FlashAttention-3: Asynchrony on Hopper
+- 8. FlashAttention-4: When Matrix Units Are No Longer the Limit
+- 9. Decoding Is a Different Problem
+- 10. Finding the Keys: Paged Caches and Ragged Batches
+- 11. FlashInfer
+- 12. Kernels for Multi-Head Latent Attention
+- 13. Kernels for Sparse Attention
+- 14. Kernels for Recurrent Layers
+- 15. Reading a Compressed KV Cache
+- 16. Matrix Multiplication for Linear Layers
+- 17. Mixture-of-Experts Kernels
+- 18. Fusing the Small Operations
+- 19. Communication Kernels
+- 20. Sampling Kernels
+- 21. How Kernels Are Written
+- 22. Tuning and Compile Caches
+- 23. AMD GPUs
+- 24. Numerics and Determinism
+- 25. How the Engines Choose
+- 26. One Layer, Kernel by Kernel
+- 27. Profiling
+- 28. Measuring Kernels Correctly
+- 29. Choosing Hardware With Kernels in Mind
+- 30. Common Problems
+- 31. Frequently Asked Questions
+- 32. Key Takeaways
+- 33. Source Pointers
 
 ---
 
-## 1. The Attention IO Problem
+## 1. How a GPU Executes a Kernel
 
-Attention's naive implementation is bottlenecked not by compute but by **HBM traffic** (File 02 §3.1). For sequence length `n` and head dimension `d`, computing `softmax(QKᵀ)V` naively materializes the `n×n` score matrix `S` and probability matrix `P` in HBM:
+A **kernel** is a function that runs on the GPU in many parallel instances. The vocabulary, from small to large:
+
+| Term | Meaning | Size |
+|---|---|---|
+| Thread | One instruction stream with private registers | up to 255 registers of 32 bits |
+| Warp | 32 threads that execute together | |
+| Warp group | 4 warps, the unit for matrix instructions on Hopper and later | 128 threads |
+| Thread block (CTA) | Threads that share fast on-chip memory | 1 to 1,024 threads |
+| Cluster | Several thread blocks on neighbouring processors | 2 or more blocks |
+| Grid | All thread blocks of a launch | thousands |
+
+Thread blocks run on **streaming multiprocessors** (SMs). An H100 has 132 of them, and a B200 has 148. Each contains tensor cores for matrix multiplication, ordinary arithmetic units, a register file, and shared memory.
+
+The programmer decides three things: how to divide the problem into thread blocks, how to divide each block's part into tiles, and in which order to load, compute, and store. *Nearly all performance differences between kernels for the same mathematical operation come from these three decisions.*
+
+---
+
+## 2. The Memory Hierarchy
+
+| Level | A100 | H100 | B200 | Shared by |
+|---|---|---|---|---|
+| Registers | 256 KB per SM | 256 KB per SM | 256 KB per SM | one thread each |
+| Tensor memory | none | none | 256 KB per SM | thread block |
+| Shared memory (SMEM) | up to 164 KB per SM | up to 228 KB per SM | similar to H100 | thread block |
+| L2 cache | 40 MB | 50 MB | – | whole GPU |
+| Device memory (HBM) | 80 GB, 2.0 TB/s | 80 GB, 3.35 TB/s | 180–192 GB, 8 TB/s | whole GPU |
+
+Two ratios explain most kernel designs.
+
+**HBM against SMEM.** Each SM reads 128 bytes per clock cycle from its shared memory. For the 132 SMs of an H100 at 1.83 GHz, this gives 31 TB/s, nine times the HBM bandwidth. Data that is needed more than once should be kept on the chip.
+
+**SMEM against tensor cores.** The matrix units of an H100 perform 4,096 BF16 operations per clock and SM. Fed by 128 bytes, or 64 BF16 numbers, per clock, each number loaded from SMEM must be used in 64 operations. Tiles must therefore be large enough that every element is reused often.
+
+---
+
+## 3. Rooflines Inside the Chip
+
+File 01 introduced the roofline with two limits, arithmetic and HBM. Inside a kernel there are more. A useful method, taken from the FlashAttention-4 paper (arXiv 2603.05451), is to count *cycles per resource* for one tile.
+
+An attention tile with `M` queries, `N` keys, and head dimension `d` needs
 
 ```
-HBM traffic ≈ Θ(n² + n·d)   for the n×n intermediates
+matrix work:    two products, QKᵀ and PV          4·M·N·d operations
+exponentials:   one per score                       M·N operations
+SMEM reads:     operands of both products           about 3·M·N·d / 64 bytes, for tiles of 128
 ```
 
-At `n = 8192`, `d = 128`, FP16, the `2n²` term (~128 MB) dwarfs the `2n·d` term (~2 MB). So naive attention spends its time writing the giant `S`/`P` matrices to HBM and reading them back — it's memory-bound on HBM, and the tensor cores idle. The FLOPs are `O(n²·d)` but the *bottleneck* is the `O(n²)` memory traffic. This is the problem FlashAttention solves, and understanding it is prerequisite to understanding every modern attention kernel: the goal is to compute the exact same result *without* materializing the `n×n` intermediates in HBM.
+For `M = N = d = 128`:
+
+| Resource | H100 per clock and SM | Cycles | B200 per clock and SM | Cycles |
+|---|---|---|---|---|
+| Tensor cores (BF16) | 4,096 operations | 2,048 | 8,192 operations | 1,024 |
+| Exponential unit | 16 operations | 1,024 | 16 operations | 1,024 |
+| SMEM reads | 128 bytes | more than 768, since smaller tiles reload operands | 128 bytes | 768 |
+
+On Hopper, the matrix units are clearly the slowest. If everything else overlaps with them, the kernel runs at full speed. On Blackwell, matrix units became twice as fast, while exponentials and SMEM did not. *Computing the softmax now takes as long as the matrix multiplication.* This **asymmetric scaling** is the central fact of kernel design in 2025 and 2026. It appears again with FP8 and FP4, where matrix units become two and four times faster still.
+
+With low precision, the picture becomes extreme. For the same tile on a B200:
+
+| | BF16 | FP8 | FP4 |
+|---|---|---|---|
+| Tensor cores | 1,024 cycles | 512 | 256 |
+| Exponentials | 1,024 | 1,024 | 1,024 |
+| SMEM reads | 768 | 384 | 192 |
+
+In FP4, attention would spend 75% of the time waiting for the softmax if nothing were done. This is why FP4 is used for linear layers, which have no exponentials, and attention stays at BF16 or FP8 in most systems. Emulating exponentials on other units (§8) changes the balance, but not by a factor of four.
+
+NVIDIA reacted: B300 and GB300 double the throughput of the exponential unit.
 
 ---
 
-## 2. FlashAttention: Tiling and Online Softmax
+## 4. The I/O Problem of Attention
 
-FlashAttention (Dao et al. 2022, arXiv 2205.14135) computes exact attention while keeping the `n×n` intermediates out of HBM, by **tiling** the computation to fit in on-chip SRAM and using **online softmax** to combine tiles incrementally.
+The formula `softmax(QKᵀ/√d)·V` suggests three steps: compute a score matrix `S` of size `n × n`, normalize it to `P`, and multiply by `V`. If the steps are separate kernels, `S` and `P` are written to HBM and read again.
 
-### 2.1 Tiling
-
-SRAM (shared memory) is small (~192 KB/SM on A100, ~228 KB on H100) but fast (~10–20 TB/s, an order of magnitude faster than HBM). FlashAttention tiles `Q` into row blocks and `K`/`V` into column blocks sized to fit in SRAM. For each Q tile, it streams through the K/V tiles, computing partial attention in SRAM, and accumulates the output — never writing `S` or `P` to HBM. Only Q, K, V (read once) and the output O (written once) touch HBM, plus small softmax statistics. The `n×n` matrix exists only transiently in SRAM, tile by tile.
-
-### 2.2 Online softmax
-
-The challenge in tiling is the softmax, which normally needs the *full* row of scores (to compute the max and the sum of exponentials) before any output can be produced. FlashAttention uses **online softmax** (the Milakov–Gimelshein running-statistics trick, File 02 §3.2): maintain a running max `m`, running denominator `ℓ`, and running output accumulator `O`. For each new K/V tile producing local scores `S_tile`:
+For `n = 8,192` and one head with `d = 128` in FP16:
 
 ```
-m_new = max(m_old, rowmax(S_tile))
-correction = exp(m_old − m_new)
-ℓ_new = correction · ℓ_old + rowsum(exp(S_tile − m_new))
-O_new = correction · O_old + exp(S_tile − m_new) · V_tile
+Q, K, V, output:   4 · 8,192 · 128 · 2 bytes    =   8 MB
+S and P:           2 · 8,192² · 2 bytes         = 268 MB, each written and read
 ```
 
-When a new tile reveals a larger max, the `correction` factor rescales the previously-accumulated output and denominator, keeping everything numerically stable in a single streaming pass. At the end, `O = O / ℓ`. This is the algorithmic key — it lets attention be computed tile-by-tile (so tiles fit in SRAM) while producing the exact softmax-normalized result, with no full-row materialization.
+97% of the traffic concerns intermediate results that nobody needs. This is the inefficiency that FlashAttention removed. At `n = 131,072`, `S` alone would need 34 GB per head, so the naive method is not merely slow but impossible.
 
-### 2.3 The IO complexity result
+---
 
-By keeping tiles in SRAM of size `M`, HBM traffic drops from `Θ(n²)` to:
+**A second kind of waste.** Even without `S` and `P`, separate kernels for score, mask, softmax, dropout, and product would each be launched, scheduled, and synchronized. For one decode token with a context of 1,000, the useful work lasts a few microseconds, comparable to the launch itself. Fusing the steps into one kernel is therefore worthwhile at both ends: for long sequences because of traffic, and for short ones because of overhead.
+
+---
+
+## 5. FlashAttention
+
+### 5.1 Tiling
+
+FlashAttention (Dao et al., arXiv 2205.14135) computes the output for one tile of queries completely before moving on. It holds the query tile in SMEM, streams the key and value tiles past it, and never writes a score to HBM.
+
+### 5.2 Online softmax
+
+The softmax needs the maximum and the sum of a whole row, but only a part of the row is visible at a time. The solution is to keep running statistics and to correct earlier results:
 
 ```
-FlashAttention HBM traffic ≈ Θ(n²·d / M)
+for each key/value tile:
+    s      = q · Kᵀ_tile / √d
+    m_new  = max(m, max(s))
+    c      = exp(m − m_new)                 # correction for a new maximum
+    l      = c·l + Σ exp(s − m_new)
+    o      = c·o + exp(s − m_new) · V_tile
+    m      = m_new
+output = o / l
 ```
 
-For `M ≈ 192 KB`, `d = 128`, this is roughly `n·d` (linear in `n`) rather than `n²` for `n ≫ √M` — eliminating one factor of `n`. The practical result: **2–4× speedup** over naive attention and, crucially, the removal of the `O(n²)` memory blowup, which is what makes long-context prefill (tens of thousands of tokens) feasible at all (File 13). FlashAttention is exact (not an approximation) — it computes bit-equivalent results to naive attention, just with a better IO schedule.
+**By hand.** One query, four keys with scores `[1, 3, 2, 5]`, tiles of two.
 
----
+*Tile 1,* scores `[1, 3]`: `m = 3`, exponentials `[0.135, 1]`, `l = 1.135`, `o = 0.135·v₁ + v₂`.
 
-## 3. FlashAttention-2
-
-FlashAttention-2 (Dao 2023, arXiv 2307.08691) refines FA-1's work partitioning for better GPU utilization:
-
-- **Parallelize over the query dimension:** FA-1 parallelized over K/V blocks (with the Q in the inner loop); FA-2 parallelizes over Q blocks across thread blocks/warps, which maps better to the GPU's parallelism and reduces synchronization. Each thread block handles a Q tile independently.
-- **Reduce non-matmul FLOPs:** the online-softmax rescaling (the `correction` multiplies) are non-matmul operations that don't use the tensor cores. FA-2 reorganizes to minimize these — e.g. deferring the final `/ℓ` normalization to the end rather than rescaling every tile — so more of the work is tensor-core matmul.
-- **Better warp-level work distribution:** reduces shared-memory bank conflicts and improves occupancy.
-
-The result: FA-2 reaches **~70–75% of A100 peak FLOP/s** for attention (up from FA-1's ~30–50%), roughly 2× FA-1. It became the standard attention kernel for prefill on A100-class hardware and the basis for paged variants.
-
----
-
-## 4. FlashAttention-3 (Hopper)
-
-FlashAttention-3 (2024) is specialized for the **H100 (Hopper)** architecture, exploiting hardware features absent on A100:
-
-- **TMA (Tensor Memory Accelerator):** Hopper's hardware engine for asynchronous bulk transfers between HBM and SMEM. FA-3 uses TMA to load tiles asynchronously, freeing the SMs to compute while data is fetched — overlapping memory and compute at the hardware level.
-- **WGMMA (Warp Group Matrix Multiply-Accumulate):** Hopper's larger matrix-multiply instruction operating on warp *groups* (4 warps), with bigger tile shapes (e.g. 64×256×16). FA-3 issues WGMMA for the QKᵀ and PV matmuls, using the tensor cores more efficiently.
-- **Warp specialization (producer-consumer):** FA-3 splits warps into *producers* (which use TMA to fetch the next tiles into SMEM) and *consumers* (which compute on the current tiles with WGMMA). This producer-consumer pattern overlaps the memory fetch with the matmul — while consumers compute on tile `i`, producers fetch tile `i+1` — hiding HBM latency behind compute (the overlap principle, File 05 §34, at the warp level).
-- **FP8 support:** FA-3 adds an FP8 path (with incoherent processing — a random rotation spreading outliers, File 02 §16 — for accuracy) for ~2× throughput over FP16.
-
-The result: FA-3 reaches **up to ~740 TFLOP/s in BF16 on H100** (and higher with FP8), a major step over FA-2's A100 numbers. The asynchronous, warp-specialized design is what extracts Hopper's full attention throughput, and it's why H100 attention is so much faster than A100 — not just more FLOPs, but a kernel designed to keep the tensor cores fed via TMA-driven async pipelining.
-
----
-
-## 5. Paged Attention Kernels (vLLM Native)
-
-Standard FlashAttention assumes *contiguous* K/V. Inference engines need attention over a *paged, non-contiguous* KV cache (File 03). vLLM's original paged-attention kernel (File 03 §4, §16) gathers K/V from physical blocks via the block table.
-
-- **Inputs:** the query, the paged `key_cache`/`value_cache` (vectorized `x`-layout for coalesced 128-bit loads, File 03 §16.1), the block tables (logical→physical), and context lengths.
-- **Decode kernel:** each thread block handles a `(sequence, head)` pair, iterates the sequence's logical blocks, resolves each to a physical block via the block table, loads K/V, computes partial QKᵀ and online-softmax-accumulates (§2.2) — never materializing the full score row.
-- **Two-phase (split-K) reduction:** for long contexts at small batch, partition the KV across thread blocks (phase 1: partial outputs + softmax stats per partition; phase 2: log-sum-exp combine), exposing more parallelism to fill the GPU (File 03 §16.3).
-- **Weakness:** the scattered physical-block access is less coalesced than a contiguous read, hurting performance for many short sequences (File 03 §16.5). This motivated FlashInfer (§6), which recovers coalescing and adds GQA-aware grouping.
-
-The paged kernel is the marriage of FlashAttention's online-softmax tiling with PagedAttention's block-table indirection — exact attention over a non-contiguous cache. It's correct and was foundational, but FlashInfer now usually supersedes it on performance (File 03 §16.4).
-
----
-
-## 6. FlashInfer
-
-FlashInfer (Ye et al., arXiv 2501.01005) is a library of optimized attention kernels purpose-built for LLM serving, now the default high-performance backend for both vLLM and SGLang on NVIDIA (File 03 §16.4, File 09 §7).
-
-### 6.1 What it provides
-
-- **Paged-KV attention** with the block-table/page indirection, but with layouts and access patterns tuned to recover the coalescing the vLLM native kernel lost (§5).
-- **Variable-length (ragged) batch support** via `indptr` cumulative-length arrays — handles mixed prefill (multi-token queries) + decode (single-token queries) batches without padding (File 02 §20).
-- **GQA-optimized grouping:** reads each shared KV head once per query-head group (File 02 §28), preserving GQA's bandwidth saving — a key advantage over GQA-unaware kernels.
-- **Specialized wrappers:** `BatchPrefillWithPagedKVCacheWrapper` (prefill, compute-bound) and `BatchDecodeWithPagedKVCacheWrapper` (decode, memory-bound), each optimized for its regime.
-- **Plan/run split** (File 09 §18): a planning phase computes the work partitioning (CUDA-graph-compatible), and a run phase executes it.
-
-### 6.2 Why it's faster
-
-FlashInfer combines FlashAttention's tiling/online-softmax with paged-KV gather, better block layouts for coalescing, warp specialization, autotuned tile sizes, and GQA grouping. The net is **1.5–2× over vLLM's native paged kernel** in many regimes (File 03 §16.4), especially the decode path (many short sequences, GQA) where the native kernel's scattered access hurt. It also unifies prefill and decode into one library with a consistent paged-KV, varlen interface, simplifying the engines' attention backends. FlashInfer's adoption by both vLLM and SGLang reflects that purpose-built serving-attention kernels beat both naive FlashAttention (which doesn't do paged KV) and the first-generation paged kernels (which weren't as optimized). It is the current state of the art for production paged attention on NVIDIA.
-
-### 6.3 Workspace and CUDA-graph integration
-
-FlashInfer requires a **workspace buffer** (scratch for the split-K partitioned reductions), pre-allocated by the engine. Its plan/run split makes it CUDA-graph-friendly: the plan (work partitioning for a given batch shape) is baked into the captured graph (File 09 §18), so graph replay skips re-planning. This integration with CUDA graphs (§7, File 09 §8) is part of why FlashInfer + CUDA-graph decode is so fast — the per-step attention has neither launch overhead (graph) nor planning overhead (baked in).
-
----
-
-## 7. H100 / Hopper Architecture for Inference
-
-Understanding the GPU is essential to understanding the kernels. The H100 SXM5 (Hopper) is the dominant inference GPU of 2023–2025.
-
-### 7.1 Specs
-
-- **80 GB HBM3 at ~3.35 TB/s** — the memory bandwidth that bounds decode (File 01 §2). (H100 NVL and H200 variants have more/faster memory.)
-- **989 TFLOP/s BF16** (1979 with FP8) — the compute that bounds prefill.
-- **132 SMs**, 4th-gen tensor cores supporting FP8/BF16/FP16/TF32/INT8.
-- **67 MB L2 cache.**
-- **NVLink 4.0 at 900 GB/s** bidirectional (NVL8/NVSwitch) — the interconnect for TP (File 05 §2.4).
-
-### 7.2 Hopper features that kernels exploit
-
-- **TMA (Tensor Memory Accelerator):** hardware async bulk HBM↔SMEM transfer, freeing SMs to compute during transfers (used by FA-3, §4).
-- **WGMMA (warp-group MMA):** larger matrix-multiply instructions over 4-warp groups, higher tensor-core utilization (FA-3, §4).
-- **Thread block clusters / distributed shared memory:** SMs can share SMEM within a cluster, enabling larger effective tiles.
-- **Transformer Engine:** automatic FP8/FP16 mixed-precision with dynamic scaling, for FP8 inference (File 02 §11.4).
-- **The ridge point** (File 01 §2): H100's `989 TFLOP/s ÷ 3.35 TB/s ≈ 295 FLOP/byte` (BF16) means it needs large batches to be compute-bound — its huge compute makes it even more memory-bound at small batch than A100, reinforcing that decode is bandwidth-limited and that reducing bytes moved (GQA, MLA, quantization, FP8 KV) is the key decode optimization.
-
-### 7.3 Why H100 is the inference workhorse
-
-H100's combination of high bandwidth (fast decode), high FP8 compute (fast prefill, efficient quantized serving), NVLink (efficient TP), and the Hopper features that FA-3/FlashInfer exploit make it the standard production inference GPU. The successor generations (H200 with 141 GB/4.8 TB/s, Blackwell B200 with 192 GB/8 TB/s and FP4) push bandwidth and add lower-precision formats, but the architectural lessons — bandwidth bounds decode, async-pipelined kernels extract throughput, low precision (FP8/FP4) doubles compute — carry forward (File 16).
-
----
-
-## 8. AMD ROCm and MI300X
-
-AMD's MI300X is the leading non-NVIDIA inference GPU, and both vLLM and SGLang support it via ROCm.
-
-### 8.1 MI300X specs
-
-- **192 GB HBM3** (3 stacks × 64 GB) at **~5.3 TB/s** — substantially more capacity and bandwidth than H100's 80 GB/3.35 TB/s.
-- **~1307 TFLOP/s FP16** (no sparsity), **~2614 TFLOP/s FP8.**
-- **CDNA3 architecture**, 8 GPU dies (chiplets) in one package (MI300A adds CPU dies for a unified APU).
-
-### 8.2 The bandwidth and capacity advantage
-
-MI300X's **5.3 TB/s vs H100's 3.35 TB/s** is a 1.58× bandwidth advantage — and since decode is memory-bandwidth-bound (File 01 §2), decode *should* be up to 1.58× faster. In practice it's ~1.2–1.4× due to memory-access-pattern and kernel-maturity differences. The **192 GB capacity** (2.4× H100) is a bigger deal: it lets a 70B model fit in FP16 on a *single* MI300X (140 GB weights + KV in 192 GB), or larger models on fewer GPUs — reducing the TP degree needed and its communication overhead (File 05 §12). For memory-bound, capacity-hungry inference (large models, long context, high concurrency), MI300X's memory is a genuine advantage.
-
-### 8.3 ROCm software
-
-- **HIP** (Heterogeneous Interface for Portability): compiles CUDA-style code to AMD GPU ISA. Much CUDA code ports to HIP with modest effort, but hand-tuned CUDA kernels (some custom attention, certain quantized matmuls) need HIP porting.
-- **RCCL:** the ROCm equivalent of NCCL for collectives (File 05 §3).
-- **Triton on ROCm (HIP Triton):** Triton kernels (§9) compile to AMD, so the Triton attention backend (File 09 §7.2) works on MI300X — a major reason Triton matters (portability across vendors).
-- **FlashAttention ROCm:** a Triton-based FA port provides FlashAttention on AMD.
-
-vLLM and SGLang both have ROCm builds and AMD CI/CD. Performance is typically **~85–90% of CUDA** in LLM workloads, the gap from kernel maturity (NVIDIA kernels are more tuned) and some features being CUDA-first. The capacity advantage often offsets the per-kernel gap for memory-bound large-model serving. MI300X is the most credible NVIDIA alternative for inference, and its support in both engines (with Triton providing portable kernels) is a significant counterweight to NVIDIA's dominance (File 16, File 20 §competitive dynamics).
-
----
-
-## 9. Triton Kernel Development
-
-**Triton** (OpenAI's GPU programming language) is a Python-embedded DSL for writing GPU kernels, central to both engines' portability and custom kernels.
-
-### 9.1 The programming model
-
-Triton lets you write tile-based GPU kernels in Python with `@triton.jit`. You specify tile sizes and the per-program-instance logic; Triton handles the low-level details (thread/warp mapping, memory coalescing, some optimization) and compiles to PTX (NVIDIA) or via LLVM to AMD. Key primitives: `tl.load`/`tl.store` (tiled DRAM access), `tl.dot` (tensor-core matmul), `tl.exp`/`tl.sum`/`tl.max` (math/reductions), `tl.atomic_add` (atomics). `@triton.autotune` searches tile-size configurations for the best performance.
-
-### 9.2 Why Triton matters for inference engines
-
-- **Portability:** the same Triton kernel compiles to NVIDIA *and* AMD (HIP Triton), so a Triton attention backend (File 09 §7.2) serves both vendors — far less effort than maintaining separate CUDA and HIP kernels. This is why Triton is the AMD fallback backend.
-- **Productivity:** writing a fused kernel (§10) in Triton is far faster than in raw CUDA, letting the engines implement custom kernels (attention variants, fused norm/activation, quantized matmul) quickly.
-- **Performance:** Triton kernels reach ~80–90% of hand-tuned CUDA (File 09 §7.2) — not always optimal, but close, and the productivity/portability often justify the small gap. Critical kernels (FlashInfer attention) use hand-tuned CUDA; the long tail of custom kernels uses Triton.
-
-### 9.3 Example kernels
-
-- **RMSNorm** (§10): tile along the hidden dim, load the tile, compute the partial sum-of-squares with a warp reduction (`tl.sum`, accumulated in FP32, File 02 §13.3), normalize and scale, fused with the weight multiply. `BLOCK_SIZE` autotuned.
-- **SiLU + multiply** (SwiGLU, §10): load the gate and up projections, compute `silu(gate) * up`, write — one kernel, avoiding HBM round-trips.
-- **Quantized matmul:** GPTQ Marlin-style INT4×FP16 with interleaved dequantization (File 06 §3.1).
-- **Attention:** the Triton attention backend implements FlashAttention-style tiling/online-softmax in Triton for portability and for variants not yet in FlashInfer.
-
-SGLang and vLLM both ship many Triton kernels; Triton is the practical answer to "write a fast, portable GPU kernel without months of CUDA work," and it's increasingly how new kernels (including for new hardware and new attention variants) are developed.
-
----
-
-## 10. Fused Kernels
-
-The recurring optimization across the stack: **fuse operations to cut HBM round-trips**, because the bandwidth-bound decode path (File 01 §2) is limited by memory traffic, not compute. Each unfused operation reads its inputs from HBM and writes its outputs back, only for the next operation to read them again — wasteful. Fusion keeps intermediates in registers/SMEM.
-
-- **RMSNorm + QKV projection + RoPE:** normalize, project to Q/K/V, and rotate (RoPE) in a fused sequence, keeping the normalized activations and rotated Q/K in registers rather than round-tripping HBM (File 02 §13.2, §5.1).
-- **SiLU ⊙ multiply (SwiGLU):** the gate and up projections feed a fused activation-and-multiply, avoiding two HBM passes (File 02 §24).
-- **Residual add fusion:** the residual add is fused into the adjacent matmul's epilogue (File 02 §14.1), and into the all-reduce for TP (File 05 §10.2).
-- **Quantized matmul with fused dequant:** dequantize weights inside the GEMM (Marlin, AWQ, FP8) rather than dequantizing to HBM then multiplying (File 06 §3.1) — the dequant overlaps with the matmul.
-- **Sampling fusion:** penalties + temperature + top-k/top-p + sample in one kernel (File 02 §8.5).
-
-The cumulative effect is significant: a transformer layer has many bandwidth-bound elementwise/normalization operations (RMSNorm ×2, residual ×2, activation, RoPE) that, unfused, would each cost an HBM round-trip; fused, they cost nearly nothing beyond the matmuls. For decode, where the layer is already memory-bound on weight reads, eliminating these extra round-trips is a direct latency win. Both engines fuse aggressively (vLLM's `csrc`/Triton kernels, SGLang's sgl-kernel, File 06 §17, File 09 §13), and the fusion set is the same because the same bandwidth bottleneck drives both. Fusion is the kernel-level expression of the database's central theme: minimize bytes moved (File 01 §2).
-
----
-
-## 11. Multi-GPU Attention with Tensor Parallelism
-
-Under tensor parallelism (File 05 §2), attention is split by head, and the kernel layer must handle the sharding and the collective.
-
-### 11.1 The TP attention kernel flow
-
-- **Q/K/V projection (column-parallel):** each GPU computes Q for its subset of query heads and K/V for its subset of KV heads. For GQA with 8 KV heads and TP=8, each GPU has 1 KV head and its share of query heads (File 05 §2.3).
-- **Attention (local):** each GPU runs the (paged, FlashInfer) attention for *its* heads independently — no communication, because each head's attention is self-contained. This is why attention parallelizes cleanly under TP (the heads don't mix).
-- **Output projection (row-parallel) + AllReduce:** the per-head outputs (partitioned across GPUs) are projected and **AllReduced** to combine the heads (File 05 §2.2). This is the one collective per attention block.
-
-### 11.2 The AllReduce in the kernel path
-
-The output-projection AllReduce is on the decode critical path (File 05 §2.4): for decode (batch of single tokens), it's a small (~16 KB/sequence) but frequent (per layer) latency-bound collective. The kernel-level optimizations (File 05 §3.4, §10.2):
-
-- **Custom all-reduce:** for small tensors, a hand-written kernel using direct NVLink P2P, lower-latency than NCCL.
-- **Fused residual add:** the residual add after the output projection is fused into the all-reduce, saving a kernel launch.
-- **CUDA-graph capture of the collective:** the AllReduce is captured into the decode CUDA graph (File 05 §30, File 09 §8.3), eliminating its launch overhead.
-
-So the multi-GPU attention kernel path is: local per-head paged attention (FlashInfer) → row-parallel output projection → custom/fused AllReduce (graph-captured). The collective is the only inter-GPU step, and the kernel-level work (custom all-reduce, fusion, graph capture) minimizes its critical-path cost.
-
-### 11.3 GQA under TP at the kernel level
-
-With GQA and high TP, each GPU may hold only 1 KV head serving several query heads. The attention kernel must read that 1 KV head once and reuse it across the query heads (GQA grouping, File 02 §28) — which FlashInfer does. If the KV heads don't divide evenly by the TP degree (e.g. 8 KV heads, TP=16), KV heads are replicated across GPU pairs (File 05 §2.3), and the kernel handles the replicated layout. The interaction of GQA, TP, and the attention kernel is a place where the architecture (TP sharding), the model (GQA head counts), and the kernel (GQA-aware gather) must all align — a mismatch (e.g. a GQA-unaware kernel under TP) silently wastes the bandwidth saving (File 02 §28).
-
----
-
-## 12. CUDA Profiling for Inference
-
-Optimizing kernels requires measuring them. Two NVIDIA tools are essential.
-
-### 12.1 Nsight Systems (nsys) — system-level
-
-`nsys profile --trace=cuda,nvtx,nccl python serve.py` produces a **timeline** of CPU, CUDA, and NCCL activity. It answers: is the GPU idle between steps (scheduling overhead, File 09 §29)? Are the AllReduces (NCCL) on the critical path? Is there a CPU bottleneck (tokenization, sampling)? Is memory transfer (H2D/D2H) overlapping with compute (File 09 §12)? The timeline view is the first place to look for *architectural* inefficiencies — gaps where the GPU waits for CPU or communication. NVTX range annotations (which both engines add) label the timeline with meaningful phases (prefill, decode, attention, sampling), making the trace readable.
-
-### 12.2 Nsight Compute (ncu) — kernel-level
-
-`ncu --set full python kernel_bench.py` profiles individual kernels against the **roofline** (File 01 §2): achieved FLOP/s vs peak, achieved bandwidth vs peak, memory-access efficiency (L2 hit rate, global load/store efficiency), and warp occupancy. It answers: is this kernel compute-bound or memory-bound? Is it near the roofline or leaving performance on the table? Are memory accesses coalesced (high efficiency) or scattered (low efficiency — the paged-attention concern, File 03 §16.5)? ncu is the tool for *kernel* optimization — diagnosing whether the attention kernel, the GEMM, or the sampling kernel is the bottleneck and why.
-
-### 12.3 What to profile in LLM inference
-
-- **GEMM kernels (QKV/FFN projections):** should be near the compute roofline for large batch (prefill). If not, check tile sizes, quantization-kernel efficiency.
-- **Attention kernel:** memory-bound for decode (small batch), compute-bound for prefill (large batch). Check coalescing (paged access) and GQA grouping.
-- **AllReduce (TP):** latency-sensitive; check the NCCL trace in nsys for whether it's on the critical path and whether NVLink is used (File 05 §27).
-- **RMSNorm/LayerNorm, RoPE, activation:** should be fast and bandwidth-bound; if they show up significantly, they're probably unfused (fix: fuse them, §10).
-- **Sampling kernel:** vectorized softmax + top-k; can matter for small models with large vocabularies (File 02 §14.4).
-
-### 12.4 Engine profiling integration
-
-Both engines integrate profiling: vLLM's `--profile` flag and torch.profiler integration with NVTX annotations; SGLang's `--enable-profiling` and `python -m sglang.bench_serving --profile`. These let you profile *while serving* (realistic workload) rather than synthetic microbenchmarks. The workflow: use nsys to find *where* time goes (which phase, GPU idle gaps, communication), then ncu to understand *why* a specific kernel is slow (roofline position, occupancy, coalescing). This top-down approach — system timeline first, then kernel deep-dive — is the disciplined way to optimize, avoiding the trap of micro-optimizing a kernel that isn't the bottleneck.
-
----
-
-## 13. FlashAttention: A Worked Derivation
-
-To solidify §2, work the online-softmax recurrence on a tiny example. Suppose a query attends to 4 keys with scores `s = [1, 3, 2, 5]` (post-scaling), processed in two tiles of 2: `[1, 3]` then `[2, 5]`. The correct softmax-weighted output is `Σ softmax(s)_i · v_i`. FlashAttention computes this without ever holding all 4 scores at once.
-
-**Tile 1 — scores `[1, 3]`, values `v1, v2`:**
-```
-m = max(1, 3) = 3
-p = [exp(1−3), exp(3−3)] = [0.135, 1.0]
-ℓ = 0.135 + 1.0 = 1.135
-O = 0.135·v1 + 1.0·v2   (unnormalized accumulator)
-```
-
-**Tile 2 — scores `[2, 5]`, values `v3, v4`:**
-```
-m_new = max(3, max(2,5)) = 5
-correction = exp(m_old − m_new) = exp(3−5) = 0.135
-# rescale the old accumulator and denominator to the new max
-ℓ = correction·1.135 + (exp(2−5) + exp(5−5)) = 0.153 + (0.050 + 1.0) = 1.203
-O = correction·O_old + (exp(2−5)·v3 + exp(5−5)·v4)
-  = 0.135·(0.135·v1 + 1.0·v2) + (0.050·v3 + 1.0·v4)
-```
-
-**Finalize:** `O / ℓ`. Expanding, the weights are `[0.135·0.135, 0.135·1.0, 0.050, 1.0] / 1.203 = [0.0152, 0.1124, 0.0416, 0.831]`, which equals `softmax([1,3,2,5])` exactly. The recurrence produced the exact softmax-weighted output while only ever holding 2 scores at a time — the essence of FlashAttention. The `correction = exp(m_old − m_new)` rescaling is what keeps the accumulator consistent as larger maxima are discovered tile by tile, and accumulating in FP32 (File 02 §16) keeps it numerically stable over thousands of keys. Scaling this to real tiles (e.g. 128 keys per tile, `d=128` value vectors), the same recurrence streams through the KV in SRAM-sized tiles, never materializing the full score row in HBM (§2.3).
-
-### 13.1 Worked IO numbers
-
-For `n = 8192`, `d = 128`, FP16, A100 (SRAM `M ≈ 192 KB`, HBM `2 TB/s`):
-- **Naive:** `2n² = 2·8192² ≈ 128 MB` written + read for S/P → at 2 TB/s, ~`128 MB / 2 TB/s × 2 (write+read) ≈ 128 µs` just for the score-matrix traffic, before the value aggregation.
-- **FlashAttention:** `~4nd = 4·8192·128·2 ≈ 8 MB` for Q/K/V/O → ~`4 µs` of HBM traffic. The `n×n` never touches HBM.
-
-That's a ~30× reduction in HBM traffic for the score matrix, which is why FlashAttention is 2–4× faster overall (HBM traffic was the bottleneck) and why it scales to long contexts where naive attention's `O(n²)` memory simply wouldn't fit (128 MB at 8K, ~2 GB at 32K, ~32 GB at 128K — impossible to materialize). FlashAttention's linear-in-`n` HBM traffic is what makes 128K+ context prefill feasible (File 13).
-
----
-
-## 14. The GPU Memory Hierarchy
-
-Kernel performance is governed by the memory hierarchy, and inference kernels are designed around it.
+*Tile 2,* scores `[2, 5]`: `m_new = 5`, `c = e⁻² = 0.135`, exponentials `[0.050, 1]`.
 
 ```
-Registers:   ~256 KB/SM, ~fastest, per-thread       (kernel working set)
-SMEM/L1:     ~228 KB/SM (H100), ~10–20 TB/s          (FlashAttention tiles)
-L2 cache:    ~50 MB (H100), shared across SMs        (reused data)
-HBM:         80 GB (H100), ~3.35 TB/s                (weights, KV cache)
+l = 0.135·1.135 + 1.050           = 1.203
+o = 0.135·(0.135·v₁ + v₂) + 0.050·v₃ + v₄
 ```
 
-The 3 orders of magnitude bandwidth gap between SRAM (~tens of TB/s aggregate) and HBM (~3 TB/s) is why FlashAttention's tiling (keep data in SRAM) wins, and why fusion (keep intermediates in registers/SMEM rather than HBM) wins (§10). The art of an inference kernel is **maximizing data reuse in the fast tiers**: load a tile from HBM once, reuse it many times in SRAM/registers, write the result once. The arithmetic intensity (FLOP/byte-from-HBM, File 01 §2) measures this reuse — high reuse = high intensity = compute-bound (good, the hardware is busy); low reuse = low intensity = memory-bound (the hardware waits on HBM). Decode is inherently low-reuse (read all weights to produce one token, File 01 §2), which is why it's memory-bound; the kernel can't change that, but it can ensure the reuse that *is* possible (KV in SRAM during attention, weights streamed efficiently) is captured. TMA (§4, §7.2) accelerates the HBM→SMEM transfer specifically to feed the SRAM tiers faster.
+*Result:* weights `[0.015, 0.113, 0.041, 0.831]`, which is exactly `softmax([1, 3, 2, 5])`. The method is not an approximation, although rounding differs slightly from the naive order.
+
+### 5.3 The I/O bound
+
+With an on-chip memory of `M` elements, the paper proves
+
+```
+standard attention:   Θ(n·d + n²)      accesses to HBM
+FlashAttention:       Θ(n²·d² / M)
+```
+
+and that no exact algorithm can do better for all values of `M`. For `d = 128` and `M = 100,000`, `d²/M = 0.16`: about six times fewer accesses than `n²`. The paper measured up to nine times fewer.
+
+A correction of a common mistake, which also appeared in an earlier version of this file: the bound contains `d²`, not `d`, and it does *not* make attention linear in `n`. Traffic is still quadratic with a small constant, because each query tile must see all keys once. What is linear is the *memory requirement*, and that is what made long contexts possible.
 
 ---
 
-## 15. Occupancy and the Kernel-Launch Cost
+## 6. FlashAttention-2: Better Division of Labour
 
-Two GPU concepts that recur in inference kernel tuning:
+The first version reached only 25 to 40% of the theoretical speed of an A100. FlashAttention-2 (arXiv 2307.08691) reached 50 to 73% through reorganization alone:
 
-### 15.1 Occupancy
-
-**Occupancy** is the ratio of active warps to the maximum the SM supports. Higher occupancy lets the GPU hide memory latency (while one warp waits on HBM, another computes). But occupancy is limited by per-thread register usage and per-block SMEM usage — a kernel using lots of registers/SMEM (like a large-tile FlashAttention) runs fewer concurrent warps. There's a sweet spot: enough occupancy to hide latency, but large enough tiles to maximize reuse. FA-2's repartitioning (§3) improved occupancy; ncu (§12.2) reports it. For memory-bound decode kernels, sufficient occupancy to hide HBM latency is key; for compute-bound prefill GEMMs, tensor-core utilization matters more than occupancy per se.
-
-### 15.2 Kernel-launch overhead
-
-Each CUDA kernel launch costs ~5 µs of CPU→GPU overhead. A decode step has ~100+ kernels (per-layer matmuls, attention, norms, AllReduces) → ~500 µs of pure launch overhead, which for a fast decode step (a few ms) is 10–25%. This is what **CUDA graphs** (§7, File 09 §8) eliminate by capturing the whole step as one replayable unit. Launch overhead is a *fixed* cost per kernel, so it hurts most when the per-kernel *work* is small — exactly the small-batch decode regime. This is why CUDA graphs give 2–3× on small-batch decode (launch overhead dominated) and little on large compute-heavy steps (launch overhead negligible). Understanding launch overhead explains why kernel *fusion* (§10) helps doubly: fewer kernels means both less HBM traffic *and* less launch overhead.
+- **Fewer slow operations.** The correction of `o` requires ordinary arithmetic, which is 16 times slower than tensor cores on an A100. The division by `l` happens only once at the end.
+- **Parallelism over queries.** Each thread block handles its own query tiles. Earlier, there was one block per head, which left most of the GPU idle for long sequences with few heads.
+- **Better distribution within a block.** Warps split the queries and not the keys. They then need not combine partial results through SMEM.
+- **Skipping.** In causal attention, tiles above the diagonal contribute nothing and are not computed, which saves almost half.
 
 ---
 
-## 16. Quantized Matmul Kernels: Marlin and FP8
+## 7. FlashAttention-3: Asynchrony on Hopper
 
-Quantization (File 06 §3) is only fast if the matmul kernel is efficient. Two key kernels:
+Hopper added hardware that can work *in the background*:
 
-### 16.1 GPTQ Marlin (W4A16)
+- The **Tensor Memory Accelerator** (TMA) copies a multidimensional tile from HBM to SMEM after a single instruction.
+- **Warp-group matrix instructions** (WGMMA) start a matrix product and return immediately.
 
-The naive W4A16 path dequantizes 4-bit weights to FP16 in HBM, then runs an FP16 GEMM — but the dequant-to-HBM step adds a full HBM round-trip, negating much of the memory saving. **Marlin** (Frantar et al. 2024) fuses dequantization into the GEMM: it loads the 4-bit weights (4× less HBM traffic than FP16), dequantizes them *in registers/SMEM* just before the tensor-core matmul, and never writes FP16 weights to HBM. With careful layout (interleaving the 4-bit values for efficient unpacking) and pipelining (overlapping dequant with matmul), Marlin reaches **near-FP16 GEMM throughput at 4-bit storage** on A100/H100. This is what makes GPTQ/AWQ W4A16 actually fast for decode — the 4× weight-read reduction (the memory-bound bottleneck, File 02 §FAQ) is realized because Marlin doesn't round-trip the dequantized weights through HBM. Without Marlin (the generic dequant-then-GEMM path), W4A16 is much slower.
+FlashAttention-3 uses both.
 
-### 16.2 FP8 GEMM
+**Warp specialization.** One warp group only issues copies (the *producer*). The others only compute (the *consumers*). They exchange "buffer full" and "buffer empty" signals. Neither waits for the other as long as a filled buffer is available.
 
-FP8 matmul (File 02 §11.4) uses the H100's native FP8 tensor cores (~2× BF16 TFLOP/s). The kernel loads FP8 weights and activations (half the bytes of BF16), runs the FP8 tensor-core matmul, and accumulates in higher precision (FP16/FP32) for accuracy. Per-tensor or per-channel scales are applied. FP8 GEMM is simpler than INT8 (no integer↔float conversion gymnastics, File 02 §11.4) and benefits *both* prefill (compute, 2× tensor-core throughput) and decode (memory, half the weight bytes). The FP8 path requires the Transformer Engine or equivalent scaling logic; both engines support it on H100+. FP8 is increasingly the default low-precision path because its kernel is efficient and its accuracy impact is small (<0.5%).
+*Why this helps, in numbers.* Suppose loading a key/value tile takes 900 cycles with latency, and computing on it takes 1,000. One after the other, that is 1,900 cycles per tile, and the tensor cores are busy for at most 53% of the time. With two buffers and a producer that works ahead, the slower of the two determines the pace: 1,000 cycles, and close to 100%. The same argument, at other scales, stands behind the overlap scheduler (File 09 §7) and dual-batch overlap (File 05 §13).
 
-### 16.3 The general principle
+**Pipelining within the consumers.** With two consumer groups, one computes a softmax while the other's matrix product is running. Then they swap. The slow exponential unit works behind the matrix units instead of after them.
 
-Quantization's benefit is only realized if the kernel keeps the low-precision data low-precision through the HBM read and dequantizes only at the last moment (in registers, fused with the matmul). A kernel that dequantizes to HBM first throws away the memory saving. This is why Marlin and the FP8 kernels matter as much as the quantization *algorithm* (GPTQ/AWQ) — the algorithm decides the bits, but the kernel decides whether the bit reduction translates to a speedup. It's another instance of the file's theme: the kernel determines whether an optimization's theoretical benefit is realized in practice.
+**FP8 with incoherent processing.** FP8 has few bits, and outliers ruin the precision. Q and K are multiplied by the same random orthogonal matrix, which spreads outliers over all dimensions and leaves `QKᵀ` unchanged. According to the authors, the error is 2.6 times smaller.
 
----
-
-## 17. The MLA Attention Kernel
-
-Multi-head Latent Attention (DeepSeek, File 02 §2.4, File 06 §7, File 15) poses a special kernel challenge because it caches a low-rank latent `c_KV`, not full K/V.
-
-- **Naive (materialize) approach:** up-project the latent to full K/V before a standard attention kernel. This is FlashAttention-compatible (the kernel sees normal K/V) but loses MLA's efficiency — you materialize the full K/V you were trying to avoid, paying the memory bandwidth MLA's latent was meant to save during the attention compute (you still saved on *cache storage*, but not on the attention's K/V read).
-- **Native MLA kernel:** attend directly on the latent `c_KV` using the weight-absorbed query (`W_Q_absorbed = W_Q · W_UKᵀ`, File 06 §7), so the attention's effective K is the compact latent. This preserves MLA's bandwidth saving in the attention itself (reading the small latent rather than full K/V) and is the high-performance path. It also handles the decoupled RoPE keys (`K_R`, File 02 §2.4) — concatenated with the latent-derived scores. A native MLA kernel is more complex (non-standard attention shape, the absorbed projection, the decoupled RoPE) and has been a development frontier; FlashInfer and the engines have added MLA support.
-
-The MLA kernel is a case where a model architecture (low-rank KV) requires a *new kernel* to realize its benefit — a generic attention kernel can run MLA only by materializing K/V (losing the attention-time benefit). This is why inference-aware architecture (File 02 §22) and kernel support co-evolve: DeepSeek designed MLA for serving cost, and realizing that cost benefit required the engines and FlashInfer to build native MLA kernels. The DeepSeek-V3-scale serving (File 05 §29.2) depends on efficient MLA attention.
+The results on an H100: 1.5 to 2 times the speed of FlashAttention-2, up to **740 TFLOPS** in FP16 (75% of the peak), and close to 1.2 PFLOPS with FP8.
 
 ---
 
-## 18. Tree Attention for Speculative Decoding
+## 8. FlashAttention-4: When Matrix Units Are No Longer the Limit
 
-Tree-based speculative decoding (File 02 §9.3, File 12) proposes a *tree* of candidate tokens and verifies them in one target forward pass — requiring a **tree attention** kernel.
+On Blackwell, §3 predicted that exponentials and SMEM traffic limit the speed. FlashAttention-4 (arXiv 2603.05451) responds in four ways.
 
-In standard causal attention, token `i` attends to tokens `0..i` (a linear causal mask). In tree speculation, the candidates form a tree (each node a proposed token, paths from root being candidate continuations), and a candidate token should attend only to its *ancestors* in the tree, not to siblings or other branches. This is a **tree attention mask** — a custom mask encoding the tree's ancestor relationships, instead of the linear lower-triangular causal mask. The kernel applies this mask so each candidate attends over exactly its path from the root, letting the target verify all tree paths in one batched forward pass (each path's attention is correct because the mask confines it to its ancestors). FlashInfer and the engines provide tree-attention kernels (a custom-mask extension of the paged attention) for EAGLE/Medusa-style tree speculation (File 12, File 09 §25). The tree mask is the kernel-level enabler of tree speculation's higher acceptance (more candidates verified per target pass than linear speculation), and building it efficiently (the mask must be applied without materializing a dense `n×n` mask) is the kernel challenge.
+**1. Larger tiles in tensor memory.** Blackwell's matrix instructions write to a new on-chip memory of 256 KB per SM and not to registers. An accumulator tile measures 128 × 128 and no longer 64 × 128. Two thread blocks on neighbouring SMs can cooperate on one product, so that each needs to load only half of an operand.
 
----
+**2. Exponentials by polynomial.** `2^x` is split into `2^⌊x⌋`, which only changes the exponent bits, and `2^(x−⌊x⌋)`, which a polynomial of degree 3 approximates using ordinary multiply-add units. The result agrees with the hardware instruction to within one BF16 step for 99% of inputs. Because registers are scarce, only 10 to 25% of the values take this path. The two units share the work.
 
-## 19. The Sampling Kernel
+**3. Conditional rescaling.** The correction factor `c` matters only if the maximum rises noticeably. In most tiles it does not, and the rescaling step is skipped.
 
-After the forward pass produces logits, sampling (File 02 §8, File 06 §10) runs as a GPU kernel — and for small models with large vocabularies it's a measurable fraction of step time.
+**4. A separate correction group.** Rescaling happens in its own warp group, outside the critical path.
 
-The sampling kernel, per sequence in the batch, applies: penalties (gather already-generated-token logits, subtract), temperature (divide), top-k (partial sort / threshold to keep the k highest), top-p (cumulative-sum over sorted probabilities, threshold), and the draw (Gumbel-max or inverse-CDF with a per-sequence RNG seed). The challenges: (a) it's over the full vocabulary (32K–256K), so the reductions (max, sum, sort) are large; (b) it must handle a *batch* of sequences each with *different* sampling parameters (File 02 §8.3), so the kernel branches/masks per sequence; (c) under TP, the logits are vocab-parallel, requiring the sampling collective (File 05 §17, §33). Efficient implementation: a fused kernel doing penalties+temperature+top-k+top-p+sample in one pass (avoiding multiple HBM round-trips over the large logit vector, §10), with the top-k done via a partial selection (not a full sort) and top-p via a sorted cumulative sum. For a 1–3B model with a 128K vocabulary, the LM-head GEMM and this sampling kernel are large relative to the tiny transformer body (File 02 §14.4), so optimizing them (and using CUDA graphs to cut their launch overhead) matters most for small models. For large models, sampling is a small fraction and gets little attention.
+The kernel reaches up to **1,613 TFLOPS** in BF16 on a B200, 71% of the peak, and is 1.1 to 1.3 times faster than NVIDIA's cuDNN 9.13. (Newer cuDNN versions have adopted similar techniques.) Compiled from Python through CuTe DSL, a kernel builds in 2.5 seconds instead of 55.
 
----
-
-## 20. Roofline Worked Examples for Inference Kernels
-
-Apply the roofline (File 01 §2) to specific kernels to predict and interpret their performance.
-
-### 20.1 Prefill GEMM (compute-bound)
-
-A prefill FFN matmul for LLaMA-3 70B at batch×seqlen = 512×512 = 262144 tokens, one layer's gate projection (`d_model 8192 → d_ff ~28672`): FLOPs ≈ `2 · 262144 · 8192 · 28672 ≈ 1.2 × 10¹⁴`. Bytes ≈ weights (`8192·28672·2 ≈ 470 MB`, read once) + activations (`262144·8192·2 ≈ 4.3 GB` in, similar out). Arithmetic intensity ≈ `1.2e14 / ~9e9 ≈ 13000 FLOP/byte` — far above H100's ridge point (295), so **compute-bound**. Expected time ≈ `1.2e14 / 989e12 ≈ 121 ms` at peak; if ncu shows ~150 ms, that's ~80% of peak FLOP/s — good. If it shows 400 ms, the kernel is inefficient (poor tiling, low tensor-core utilization) — investigate.
-
-### 20.2 Decode GEMM (memory-bound)
-
-The same gate projection in *decode* (batch 32, seqlen 1 → 32 tokens): FLOPs ≈ `2 · 32 · 8192 · 28672 ≈ 1.5 × 10¹⁰`. Bytes ≈ weights (`470 MB`, read once, shared across the 32 tokens) + tiny activations. Arithmetic intensity ≈ `1.5e10 / 4.7e8 ≈ 32 FLOP/byte` — below H100's ridge (295), so **memory-bound**. Expected time ≈ `470 MB / 3.35 TB/s ≈ 140 µs` (weight-read-bound); the FLOPs would take only `1.5e10/989e12 ≈ 15 µs`, so the kernel waits on the weight read. This is the decode regime — the time is the weight read, and more batch (more tokens sharing that read) raises intensity toward the ridge (File 02 §15.2). ncu would show this kernel near the *bandwidth* roofline, not the compute roofline — the signature of memory-bound decode.
-
-### 20.3 Interpreting the roofline position
-
-The roofline position tells you the optimization lever: a compute-bound kernel below the FLOP roofline needs better tiling/tensor-core use (or lower precision — FP8 to raise the roofline); a memory-bound kernel below the bandwidth roofline needs better coalescing or fewer bytes (quantization, GQA). A kernel *at* its roofline is optimal — further speedup requires changing the regime (more batch to become compute-bound, or lower precision to raise the ceiling). This is why ncu's roofline view (§12.2) is the core kernel-optimization tool: it immediately shows whether a kernel is compute- or memory-bound and how far from optimal, directing the fix.
+**The sequence of the four versions tells one story:** first HBM was the bottleneck, then the division of work, then waiting, and then the *non-matrix* units. Each time, hardware removed one limit and exposed the next.
 
 ---
 
-## 21. Hopper Mechanics in Depth: TMA, WGMMA, Warp Specialization
+## 9. Decoding Is a Different Problem
 
-FlashAttention-3's speedup (§4) comes from three Hopper features that deserve deeper treatment, because they represent how modern attention kernels are built.
+Everything so far concerned many queries at once: training and prefill. In decoding, each sequence has *one* query token and thousands of keys.
 
-### 21.1 TMA (Tensor Memory Accelerator)
+### 9.1 Which resource limits?
 
-Pre-Hopper, loading a tile from HBM to SMEM used many threads issuing individual loads — consuming registers and instruction slots, and the SM stalled waiting. TMA is a *dedicated hardware engine* that performs a bulk asynchronous copy of a multi-dimensional tile from HBM to SMEM with a single instruction, freeing the SM's threads to compute meanwhile. The kernel issues a TMA load for the next tile, continues computing on the current tile, and the TMA engine fills SMEM in the background. This is hardware-level memory/compute overlap (the §10/File 05 §34 overlap principle, in silicon). TMA is why FA-3 can keep the tensor cores busy — the next K/V tile arrives via TMA while the current one is being multiplied.
+Take one KV head of dimension `d`, shared by `g` query heads, with `q` query tokens per step. For each cached token, the kernel reads K and V once and uses them `g·q` times:
 
-### 21.2 WGMMA (Warp-Group Matrix Multiply-Accumulate)
+```
+bytes read:       2·d·(bytes per element)
+operations:       4·d·g·q
+intensity:        2·g·q / (bytes per element)      FLOP/byte
+```
 
-Pre-Hopper tensor-core instructions (`mma`) operated at the warp level on small tiles. WGMMA operates at the *warp-group* level (4 warps = 128 threads) on larger tiles (e.g. M×N×K = 64×256×16), issuing more work per instruction and using the tensor cores more efficiently (less instruction overhead, better data reuse). WGMMA is also *asynchronous* — it can be issued and the warp continues, with results collected later — enabling overlap with TMA loads and softmax computation. FA-3's QKᵀ and PV matmuls use WGMMA, which is a major part of its throughput.
+| Case | `g·q` | BF16 KV | FP8 KV |
+|---|---|---|---|
+| Multi-head attention, 1 token | 1 | 1 | 2 |
+| GQA with 8 query heads per KV head | 8 | 8 | 16 |
+| The same with 4 speculative tokens | 40 | 40 | 80 |
+| MLA, 128 query heads on one latent | — | about 240 | about 420 |
 
-### 21.3 Warp specialization (producer-consumer)
+The ridge of an H100 lies at 295 FLOP per byte in BF16, and that of a B200 at about 280. Three conclusions follow:
 
-FA-3 divides the thread block's warps into **producers** and **consumers**. Producers issue TMA loads to fetch the next tiles into SMEM; consumers issue WGMMA to compute on the current tiles. They coordinate via SMEM barriers (a producer signals "tile ready," a consumer signals "tile consumed, reuse the buffer"). This producer-consumer pattern, with a software pipeline of (typically) 2+ stages, overlaps the memory fetch (producers + TMA) with the matmul (consumers + WGMMA), so neither waits on the other — the kernel approaches being limited by the *slower* of memory and compute rather than their sum. This is the same overlap idea as the engine architecture's CPU/GPU overlap (File 09 §10) and EP's communication/compute overlap (File 05 §21), here at the warp level inside one kernel. Warp specialization is the defining technique of the latest attention kernels, and it's why FA-3 extracts far more of Hopper's throughput than a naive port of FA-2.
+- **For GQA models, decode attention is limited by HBM bandwidth,** by a factor of 10 or more. Clever arithmetic does not help. Reading fewer bytes does.
+- **For MLA models, it is balanced, or even limited by computation.** The cache is so small that the 128 query heads keep the matrix units busy. This is why MLA kernels are optimized like prefill kernels, and why FP8 *computation* would help them, not only FP8 storage.
+- **Speculation raises the intensity** for free, because several query tokens share one pass over the cache.
 
----
+For the MLA row: per cached token, 128 heads compute products with 576 key and 512 value elements, that is `128 · 2 · (576 + 512) = 278,528` operations, and read `576 · 2 = 1,152` bytes in BF16.
 
-## 22. The Custom All-Reduce Kernel
+### 9.2 Reading K once for all query heads
 
-vLLM's (and SGLang's) custom all-reduce for small TP decode AllReduces (File 05 §3.4, §10.2, §11.2) is worth a kernel-level look. NCCL's ring AllReduce (File 05 §15) is bandwidth-optimal but has per-step launch and synchronization overhead that dominates for tiny (16 KB) messages. The custom all-reduce instead uses **direct peer-to-peer GPU memory access over NVLink**: each GPU can read another GPU's memory directly (NVLink P2P), so a small AllReduce is implemented as each GPU reading the others' partial results and summing them locally — a few P2P reads and a local reduction, in one lightweight kernel, with lower latency than NCCL's multi-step ring for small messages. It can also **fuse the residual add** into this kernel (the AllReduce result is added to the residual stream in the same kernel, File 05 §10.2), saving a separate launch. And it's **CUDA-graph-capturable** (File 09 §8.3), so in the captured decode graph the AllReduce has no launch overhead. The custom all-reduce is a targeted optimization for the specific regime (small, frequent, latency-bound decode AllReduces) where NCCL's generality costs more than a specialized kernel — a recurring pattern where a hand-written kernel beats a general library for a specific shape (like Marlin beating generic GEMM for W4A16, §16.1).
+The table assumes that the `g` query heads of a GQA group share one load of K and V. This is not automatic. A kernel that treats each query head as an independent problem reads the same K vectors `g` times. If the copies are close in time, the L2 cache catches some of them. If not, the traffic grows by the factor `g`, and GQA loses its main benefit.
 
----
+Good decode kernels therefore assign *all query heads of a group to the same thread block*. K and V are loaded into SMEM once, and the query tile has `g · q` rows. With `g = 8` and one token, that is a tile of 8 rows, still small for matrix instructions built for 64 or 128. Utilization of the tensor cores is low, and it does not matter, since HBM is the limit.
 
-## 23. Kernel Autotuning
+This also explains a detail of tensor parallelism. A model with 8 KV heads on 8 GPUs has one group per GPU. On 16 GPUs, each KV head is duplicated on two GPUs, and each has only half of the query heads. The bytes per GPU stay the same as with 8. *Beyond the number of KV heads, more GPUs do not accelerate decode attention* (File 05 §5), unless the context is divided too.
 
-Many inference kernels are **autotuned**: the optimal tile sizes, number of warps, pipeline stages, and other parameters depend on the GPU, the problem shape (batch, sequence length, head dim), and the dtype, and the best configuration isn't known a priori. Triton's `@triton.autotune` (§9.1) searches a space of configurations (benchmarking each) and caches the best per shape. FlashInfer and CUTLASS-based kernels similarly tune or select kernels per shape. This is why warmup (File 07 §19, File 09 §17) includes autotuning — the first forward passes trigger the configuration search so steady-state runs use the best kernel. Autotuning matters because a kernel tuned for one shape (e.g. large prefill) can be far from optimal for another (small decode), and inference sees both regimes (prefill and decode, varying batch). The engines tune for the shapes they'll actually run (the captured CUDA-graph batch sizes, the typical context lengths). Autotuning is the practical reality behind "the kernel reaches 80% of peak" — that 80% is the *tuned* configuration; an untuned kernel might reach 40%. It's also why a new GPU or a new model shape can need re-tuning to hit peak performance, and why kernel libraries ship with tuned configurations for common shapes.
+### 9.3 Split-K
 
----
+A second difference: there may not be enough work items. With 4 sequences and 8 KV heads per GPU, dividing by sequence and head gives 32 thread blocks for 132 SMs. Three quarters of the GPU would be idle.
 
-## 24. The Split-K Decode Reduction, Quantified
+The solution is to split the *keys* too. Several blocks process parts of the same context, and a second phase merges their partial results with the online-softmax formula. With `(oᵢ, lᵢ, mᵢ)` from each part:
 
-The two-phase split-K decode kernel (§5, File 03 §16.3) addresses a specific problem: at small batch but long context, assigning one thread block per (sequence, head) leaves most SMs idle. Quantify: batch 4, 8 query heads (after TP), on an H100 with 132 SMs → only `4 × 8 = 32` thread blocks, using 32 of 132 SMs (~24% of the GPU). The other ~76% sits idle while those 32 blocks each grind through a long context's KV sequentially.
+```
+m = max mᵢ       l = Σ e^(mᵢ−m)·lᵢ       o = Σ e^(mᵢ−m)·oᵢ / l
+```
 
-Split-K fixes this by partitioning each sequence's KV (say 50K tokens) into, e.g., 8 partitions, launching `32 × 8 = 256` thread blocks — now exceeding the 132 SMs, fully occupying the GPU. Each block computes partial attention + softmax stats for its KV partition (phase 1); a reduction combines the 8 partials per (sequence, head) via log-sum-exp (phase 2, the same online-softmax combination, §2.2). The result: the long-context decode that would have used 24% of the GPU now uses 100%, a ~4× speedup for this small-batch-long-context regime. The number of partitions is chosen at launch based on context length and SM count to just fill the GPU. This split-K technique (analogous to split-K in GEMM) is essential for the increasingly common long-context, low-concurrency decode (a single user with a huge context, File 13) — without it, long-context decode would badly underutilize large GPUs. FlashInfer generalizes this with its plan phase choosing the partitioning (§6.3).
+For 32 items and contexts of 50,000 tokens, dividing into 8 parts gives 256 blocks and nearly fills the GPU twice. The merge step costs little.
 
----
+**A check with numbers.** Take the example of §5.2 and give each tile to a different block. Block A returns `m = 3`, `l = 1.135`, `o = 0.135·v₁ + v₂`. Block B returns `m = 5`, `l = 1.050`, `o = 0.050·v₃ + v₄`. Merging: `m = 5`, `l = e⁻²·1.135 + 1.050 = 1.203`, the same as before. The order in which the parts are finished has no influence on the mathematical result, only on rounding.
 
-## 25. The MoE Grouped-GEMM Kernel
+**How many parts?** Too few leave SMs idle, too many increase the merge work and the overhead per block. Engines or the FlashInfer planner compute it from the number of sequences, their lengths, and the SM count. With hundreds of sequences, splitting is unnecessary for short contexts and still useful for *balancing*: one sequence of 100,000 tokens among many of 1,000 would otherwise keep one block busy long after all others have finished.
 
-MoE models (File 02 §4.2, §21; File 06 §6) need a **grouped GEMM** kernel: after routing, tokens are grouped by their selected expert, and each expert's FFN multiplies its variable-size group of tokens. The kernel challenges:
-
-- **Variable group sizes:** routing is data-dependent, so each expert gets a different number of tokens. The kernel must handle the ragged grouping efficiently — gathering each expert's tokens (a scatter by routing index), running its matmul, and scattering the results back.
-- **Tensor-core padding:** each group is padded to a multiple of the tensor-core tile (e.g. 16) so the GEMM is efficient; imbalanced routing wastes compute on padding (File 02 §21.3).
-- **Quantized experts:** for FP8/GPTQ expert weights, dequantization is fused per group (like Marlin, §16.1).
-- **Stacked weights:** expert weights are stored as `[num_experts, d_ff, d_model]` tensors, and the kernel indexes the right expert's slice per group.
-
-vLLM's `fused_moe` Triton kernel (File 06 §6) and SGLang's equivalent implement this — iterating over experts, running each group's (quantized) matmul, with the gather/scatter. The grouped GEMM is the compute core of MoE inference; its efficiency (handling the raggedness, minimizing padding waste, fusing dequant) determines MoE decode/prefill speed. For distributed MoE (EP, File 05 §5), this is preceded by the dispatch all-to-all and followed by the combine — the grouped GEMM is the local-compute part between the two collectives. The kernel's data-dependent grouping is also why MoE step time is noisier than dense (File 02 §FAQ) — the group sizes (and thus the padding waste and the work distribution) vary per step with the routing.
-
----
-
-## 26. A Worked Per-Step Kernel Breakdown
-
-To connect the kernels to a real step, break down the kernels in one decode step for a dense GQA model (LLaMA-3 70B class) under TP, per layer:
-
-1. **RMSNorm** (fused with QKV) — bandwidth-bound, tiny, fused (§10).
-2. **QKV projection GEMM** (column-parallel) — memory-bound at decode (weight read), with RoPE fused in.
-3. **Write K/V to paged cache** — a scatter to the physical slots (`slot_mapping`, File 03 §3.2).
-4. **Paged attention** (FlashInfer decode wrapper) — memory-bound, reads the paged KV, GQA-grouped, possibly split-K for long context (§24).
-5. **Output projection GEMM** (row-parallel) — memory-bound, weight read.
-6. **AllReduce** (custom, fused residual) — latency-bound collective (§22).
-7. **RMSNorm** (fused with gate/up) — bandwidth-bound, fused.
-8. **Gate/up projection GEMM** (column-parallel) — memory-bound, weight read.
-9. **SiLU ⊙ multiply** — bandwidth-bound, fused (§10).
-10. **Down projection GEMM** (row-parallel) — memory-bound, weight read.
-11. **AllReduce** (custom, fused residual) — latency-bound collective.
-
-× 80 layers, then the final RMSNorm, LM-head GEMM, and sampling kernel. Without CUDA graphs, that's `~11 × 80 + a few ≈ ~900 kernel launches`, costing `~900 × 5 µs ≈ 4.5 ms` of pure launch overhead — which CUDA graphs (§15.2, §7) eliminate by replaying the whole step as one unit. The GEMMs (steps 2, 5, 8, 10) are weight-read-memory-bound at decode (§20.2), so their time is the weight read; the attention (step 4) is KV-read-memory-bound; the norms/activations (1, 7, 9) are fused and near-free; the AllReduces (6, 11) are latency-bound collectives minimized by the custom kernel. The whole step's time ≈ the weight reads (all GEMMs, ~`70 GB/3.35 TB/s ≈ 21 ms` for the full model in BF16, or ~half that in FP8) + KV reads + the AllReduce latencies, with launch overhead removed by graphs. This breakdown shows where every microsecond goes and which kernel-level optimization (fusion, FlashInfer, custom all-reduce, CUDA graphs, quantization) targets which part — the kernel layer's contribution to the step latency.
+The same formula combines results *between* GPUs in decode context parallelism (File 05 §6).
 
 ---
 
-## 27. Attention Backend Comparison
+## 10. Finding the Keys: Paged Caches and Ragged Batches
 
-Summarizing the attention kernels covered, as the engines' selectable backends (File 06 §13, File 09 §7):
+FlashAttention was written for training, where K and V are contiguous tensors. In an inference engine, they lie in scattered blocks (File 03), and every sequence has a different length. The kernel needs three additional inputs.
 
-| Backend | Paged KV | Varlen | GQA-opt | Hardware | Speed | Use |
-|---|---|---|---|---|---|---|
-| FlashInfer | yes | yes | yes | NVIDIA (Hopper+) | fastest | production NVIDIA default |
-| FlashAttention (2/3) | limited/varlen | yes | yes | NVIDIA (A100/H100) | fast | prefill, standard path |
-| vLLM native paged | yes | yes | partial | NVIDIA | moderate | fallback |
-| Triton | yes | yes | yes | NVIDIA + AMD | ~80–90% of FlashInfer | AMD/portable/fallback |
-| Torch (reference) | yes | yes | n/a | any | slow | debugging |
+**A block table.** For each sequence, the list of its physical blocks. Before loading a tile, the producer looks up its address. If a tile corresponds exactly to a block, one lookup per tile suffices, and the cost is negligible. Therefore engines choose block sizes that match kernel tiles, 64 tokens in most cases today.
 
-The hierarchy: FlashInfer for production NVIDIA (purpose-built paged-KV serving attention, §6), FlashAttention for the standard prefill path, Triton for AMD and portability (§9), the native paged kernel as a fallback, and the torch reference for correctness. The backend choice (File 06 §13, File 09 §7) must match the hardware and the model (MLA needs special handling, §17), and the KV page size must match the configured block size (File 03 §13). For most NVIDIA deployments, FlashInfer is the answer; for AMD, Triton; the others are situational. The backend is selectable because no single kernel is optimal everywhere — the engines pick a good default and expose overrides for tuning (File 11).
+**Lengths.** Sequences are concatenated without padding, and an array of offsets marks the boundaries. For queries of lengths 1, 1, 512, and 1, it reads `[0, 1, 2, 514, 515]`. One kernel call can process prefill chunks and decode tokens together.
+
+**A layout.** Whether a block stores `[tokens, heads, dim]` or `[heads, tokens, dim]` determines how well tile loads match memory order. Kernels differ in their preferences, and the engine must store the cache accordingly.
+
+**A historical note.** The original vLLM of 2023 contained its own CUDA kernel for this, with a special vector layout. It is described in many articles, and an earlier edition of this file described it as current. The file `attention_kernels.cu` has since been deleted. All backends now read the paged cache directly.
 
 ---
 
-## 28. Blackwell, FP4, and the Hardware Trajectory
+### 10.1 A decode kernel in pseudocode
 
-The hardware trajectory (detailed in File 16) shifts the kernel landscape:
+Putting the pieces together, a paged GQA decode kernel with split-K looks like this:
 
-- **H200:** H100 compute with 141 GB HBM3e at 4.8 TB/s — 1.43× H100 bandwidth → ~1.43× decode throughput (decode is bandwidth-bound), no kernel changes needed (the same kernels run faster on faster memory).
-- **Blackwell (B200):** 192 GB HBM3e at ~8 TB/s, ~4500 TFLOP/s FP4, NVLink 5.0 at 1.8 TB/s. Adds **FP4** (E2M1) — 4-bit floating point for inference with minor quality loss, doubling compute over FP8. New kernels (FP4 GEMM, FP4 attention) and the 2nd-gen Transformer Engine exploit it. FP4 inference is the next step in the precision-reduction trend (BF16 → FP8 → FP4), each doubling compute and halving weight bytes, requiring matching kernels to realize the benefit (§16.3's principle).
-- **The trend:** more bandwidth (faster decode, same kernels), lower precision (FP4/FP6, more compute, new kernels), larger/faster NVLink (TP scales further). The kernel work tracks the hardware — each new precision needs a kernel that keeps the low-precision data low-precision through the HBM read and dequantizes/computes at the last moment (§16.3). The architectural lessons (bandwidth bounds decode, async-pipelined kernels via TMA/WGMMA, low precision doubles compute) carry forward; the numbers and the precision formats change. An inference engineer tracks both the hardware (File 16) and the kernels (this file) because the optimal configuration shifts with each generation — but the roofline reasoning (File 01 §2) for *why* a configuration is optimal stays constant.
+```
+thread block (seq, kv_head, part):
+    producer warp:
+        for block in blocks of this part:
+            p = block_table[seq][block]                  # physical block
+            async copy K[p, kv_head, :, :] → SMEM buffer
+            async copy V[p, kv_head, :, :] → SMEM buffer
+            signal "full"
 
----
+    consumer warps:
+        load Q[seq, heads of this group, :]              # g rows
+        for block in blocks of this part:
+            wait "full"
+            S = Q · Kᵀ_buffer                            # g × 64 scores
+            mask positions beyond the length of the sequence
+            online softmax update with S and V_buffer
+            signal "empty"
+        write (o, l, m) of this part
 
-## 29. Varlen Batch Kernels: Packing and the `indptr` Layout
+second phase:
+    merge the parts of each (seq, head)
+```
 
-The continuous-batching engines (Files 04, 09) feed the attention kernel a *ragged* batch — sequences of different lengths, mixing multi-token prefill chunks and single-token decodes (File 02 §20). The kernel must process this without padding waste, which is what the **varlen** (variable-length) kernel APIs provide.
+Two buffers are usually enough: one is filled while the other is read. If the producer is always late, the kernel is limited by HBM, which is the expected state for GQA decoding.
 
-Instead of a padded `[batch, max_len, ...]` tensor (wasteful when lengths vary), the varlen layout concatenates all sequences end-to-end into one flat buffer and supplies a **cumulative-length index** (`cu_seqlens` in FlashAttention, `indptr` in FlashInfer) marking each sequence's boundaries: `indptr = [0, len_0, len_0+len_1, ...]`. The kernel uses this index to confine each sequence's attention to its own span — sequence `i` occupies the flat buffer from `indptr[i]` to `indptr[i+1]`, and its query attends only over its own KV (resolved via its block table). For a decode sequence, the query length is 1; for a prefill chunk, it's the chunk size — the same kernel handles both via the per-sequence query-length the index encodes. This is how one kernel invocation serves a mixed prefill+decode batch (File 02 §20, File 09 §7.1) with zero padding waste. The packing is built by the model runner / batch constructor each step (File 04 §38, File 06 §2), and the varlen kernel consuming it is what makes the heterogeneous continuous batch efficient. Without varlen support, the engine would pad to the max length (wasting compute on padding) or run separate kernels per sequence (losing batching) — varlen is the kernel feature that makes efficient continuous batching possible, which is why FlashInfer's varlen wrappers are central to both engines.
+### 10.2 Prefill with a cached prefix
 
----
+A prefill chunk is a mixture. Its queries see the cached prefix completely and the new tokens causally. For a chunk of 2,048 tokens after a prefix of 30,000, the score matrix measures 2,048 × 32,048, and only a small triangle at the right end is masked.
 
-## 30. Memory Coalescing and Access Patterns
+This changes the character of the kernel. The intensity is `2 · g · 2,048 / 2`, thousands of operations per byte, so it is limited by computation although it reads the whole prefix. The *work* grows with the prefix: the last chunk of a 128,000-token prompt costs many times more attention than the first. This is the quadratic part of long prompts, and it explains why chunk times rise (File 09 §24).
 
-A recurring kernel-performance factor is **coalescing**: when the threads of a warp (32 threads) access *consecutive* memory addresses, the hardware combines them into one (or few) wide memory transactions — efficient. When they access *scattered* addresses, each becomes a separate transaction — inefficient, wasting bandwidth (the bottleneck for memory-bound kernels). The vLLM paged-attention `x`-layout (File 03 §16.1) exists precisely to make the KV-cache reads coalesced: by laying out the inner dimension as a 16-byte-aligned vector, each thread issues a 128-bit load and the warp's loads coalesce. The paged kernel's weakness (File 03 §16.5) is that consecutive *logical* blocks can map to scattered *physical* blocks, so reads across block boundaries lose coalescing — which FlashInfer's better layouts and the GQA grouping partly recover. For GEMMs, coalescing is handled by the tiling (the tile loads are coalesced by construction). ncu (§12.2) reports "global load/store efficiency" — the fraction of fetched bytes actually used — which is the coalescing metric; low efficiency means scattered access wasting bandwidth. For memory-bound decode kernels (where bandwidth is the bottleneck), coalescing directly determines performance: a kernel reading the same bytes with poor coalescing achieves a fraction of peak bandwidth. This is why KV-cache layout (File 03 §16.1) and attention-kernel access patterns are engineered for coalescing — on the memory-bound decode path, wasted bandwidth from poor coalescing is wasted time.
+### 10.3 Other shapes of attention
 
----
-
-## 31. The LM-Head Kernel and the Vocabulary Reduction
-
-The final LM-head projection (File 02 §14.3) is a large GEMM (`d_model × vocab`, e.g. `8192 × 128000`) that produces logits over the vocabulary, followed by sampling (§19). Kernel considerations:
-
-- **Prefill optimization:** during prefill, logits are needed only for the *last* token of each sequence (to start generation), so the LM-head should be computed only for the final position, not all positions — saving a `seq_len×` factor (File 02 §14.3). The kernel/runner selects the last-token hidden states before the LM-head GEMM.
-- **Vocab-parallel under TP:** the LM head is split by vocabulary across ranks (File 05 §17), so each rank computes logits for its vocab slice, and sampling requires the cross-rank reduction (the sampling collective, File 05 §33). For top-k sampling, each rank computes its local top-k and the ranks merge — far cheaper than all-gathering the full 128K-wide logits (File 05 §33's worked numbers).
-- **Memory:** for a 128K vocabulary, the logit tensor is large (`batch × 128000 × 2 bytes`), and for a small model it's large *relative* to the model (File 02 §14.4), making the LM-head GEMM and the sampling reduction a meaningful fraction of step time for small models — hence optimizing them (fused sampling, distributed top-k, CUDA graphs) matters most there.
-
-The LM-head + sampling is the step's tail, and for large models it's a small fraction; for small models with large vocabularies it can be significant, which is why the engines optimize it (last-token-only prefill, vocab-parallel distributed top-k, fused sampling kernel) — another case where the optimal kernel work depends on the model size and vocabulary (small-model serving has different bottlenecks than large-model serving).
-
----
-
-## 32. The SMEM / Register / Occupancy Trade-off, Worked
-
-FlashAttention's tile sizes are a concrete instance of the occupancy trade-off (§15.1). Larger tiles mean more data reuse (each loaded tile is multiplied more times before eviction — higher arithmetic intensity) but consume more SMEM and registers, reducing how many warps/blocks run concurrently on an SM (lower occupancy, less latency hiding). Smaller tiles mean higher occupancy (more latency hiding) but less reuse (more HBM traffic). The optimum balances these.
-
-Worked: an H100 SM has ~228 KB SMEM. A FlashAttention tile of Q `[128 × 128]` + K `[128 × 128]` + V `[128 × 128]` in FP16 is `3 × 128 × 128 × 2 ≈ 98 KB` plus softmax statistics and double-buffering for the producer-consumer pipeline (§21.3) — pushing toward the SMEM limit, allowing perhaps one or two blocks per SM. That's *low* occupancy, but acceptable for FA-3 because the warp-specialized pipeline (TMA + WGMMA overlap, §21) hides latency without needing many resident warps — the pipeline itself provides the latency hiding that occupancy would otherwise provide. This is a subtle point: FA-3 trades occupancy for larger tiles and explicit software pipelining, and it wins because the explicit pipeline hides latency more effectively than relying on high occupancy. Pre-Hopper kernels (FA-2) leaned more on occupancy. The shift reflects Hopper's hardware (TMA, async WGMMA) enabling the explicit-pipeline approach. For the inference engineer, the lesson is that "maximize occupancy" is not always the goal — for kernels with explicit software pipelines, larger tiles with lower occupancy can win, and ncu's occupancy metric (§12.2) must be interpreted alongside the kernel's design (does it rely on occupancy or on explicit pipelining for latency hiding?).
-
----
-
-## 33. Key Takeaways
-
-1. **Attention's bottleneck is HBM traffic, not FLOPs** (§1). FlashAttention (§2) computes exact attention while keeping the `n×n` intermediates in SRAM via tiling + online softmax, cutting HBM traffic from `O(n²)` to `O(n²/M)` — 2–4× faster and enabling long context.
-2. **FA-2 improved work partitioning** (~70–75% of A100 peak); **FA-3 exploits Hopper** (TMA, WGMMA, warp specialization) for ~740 TFLOP/s on H100 (§§3–4, §21) — the async producer-consumer pipeline is the defining modern technique.
-3. **Paged attention** (§5) marries online-softmax tiling with block-table indirection; **FlashInfer** (§6) is the optimized, GQA-aware, varlen, paged backend that's now the NVIDIA default for both engines.
-4. **The hardware** (H100, §7; MI300X, §8) sets the rooflines: bandwidth bounds decode, compute bounds prefill, and the kernels are designed around the memory hierarchy (§14) — keep data in fast tiers, fuse to avoid HBM round-trips (§10).
-5. **Triton** (§9) provides portable, productive kernels (NVIDIA + AMD), used for the long tail of custom and fallback kernels; hand-tuned CUDA (FlashInfer, Marlin) for the critical paths.
-6. **Quantized matmul kernels** (Marlin §16.1, FP8 §16.2) realize quantization's benefit by keeping data low-precision through the HBM read and fusing dequant — the algorithm decides the bits, the kernel decides the speedup.
-7. **CUDA graphs** (§7, §15.2, §26) eliminate the ~5 µs/kernel launch overhead (significant for ~900-kernel decode steps), and **custom all-reduce** (§22) minimizes the latency-bound TP collectives — both critical for fast decode.
-8. **Profiling** (§12): nsys for system-level (GPU idle, communication), ncu for kernel-level (roofline position, coalescing, occupancy). Profile top-down: find where time goes, then why a kernel is slow.
-
-The kernel layer is where the roofline (File 01 §2) is either hit or missed — where the theoretical memory/compute limits become actual performance. Every optimization in this database ultimately depends on a kernel realizing it: PagedAttention needs the paged kernel, quantization needs Marlin/FP8 GEMMs, GQA needs GQA-aware attention, TP needs the custom all-reduce, and the whole decode step needs CUDA graphs. The architecture (File 09) keeps the kernels fed; the kernels (this file) make each operation fast; together they determine whether a deployment hits its roofline. File 11 unifies the algorithmic, architectural, and kernel layers into a performance-tuning methodology — measuring where a real deployment sits relative to its rooflines and which layer's optimization will move it.
+- **Speculative verification** has `k + 1` queries per sequence. With tree-shaped drafts, a token sees only its ancestors, and the kernel receives a small mask for the last tokens.
+- **Sliding windows** restrict the range of blocks. Nothing else changes, but the block table contains gaps where old blocks have been freed.
+- **Bidirectional attention** appears within images in some multimodal models, in embedding models, and in vision encoders. Many fast decode backends support only causal masks. vLLM therefore combines backends: Triton for steps with image prefixes, and FlashInfer or FlashAttention for all others.
+- **Cross attention** in speech models reads a cache of fixed length that is never extended.
 
 ---
 
-## 34. Appendix: Source Pointers
+## 11. FlashInfer
 
-- **Papers:** FlashAttention (arXiv 2205.14135), FA-2 (arXiv 2307.08691), FA-3 (2024); FlashInfer (arXiv 2501.01005); Marlin (Frantar et al. 2024). Hopper/Ada/Blackwell architecture whitepapers (NVIDIA); CDNA3/MI300 (AMD).
-- **Code:** vLLM `csrc/` (CUDA kernels: paged attention, custom all-reduce, quantized matmul) and `vllm/attention/backends/` (backend selection); SGLang `sgl-kernel/` and `sglang/srt/layers/attention/`; FlashInfer (`flashinfer-ai/flashinfer`); Triton (`triton-lang/triton`); CUTLASS (NVIDIA, the GEMM template library underlying many kernels).
-- **Tools:** Nsight Systems (`nsys`), Nsight Compute (`ncu`), the engines' `--profile`/`--enable-profiling` flags, `nvidia-smi topo -m` (interconnect topology), `NCCL_DEBUG=INFO` (collective diagnostics).
+FlashInfer (Ye et al., arXiv 2501.01005) was designed for serving from the start. Its main ideas:
 
-To trace a kernel-level optimization: start with nsys to find GPU idle gaps or slow phases → identify the bottleneck kernel → ncu to see its roofline position (compute- or memory-bound, how far from peak) and coalescing/occupancy → apply the matching fix (fusion for HBM traffic, better tiling for compute, coalescing for bandwidth, CUDA graphs for launch overhead, quantization for precision/bytes) → re-measure. This measurement-driven loop, grounded in the roofline, is how kernel performance is actually improved — and it's the kernel-level instance of the performance methodology File 11 develops for the whole system.
+**One format for all caches.** Paged caches, radix trees, and ordinary masks are all described as a *block-sparse matrix*: which key blocks each query block may see. Several formats can be composed, so that a prefix shared by many sequences is stored and loaded in a different way from their private parts.
 
----
+**Compilation on demand.** An attention variant such as a custom position bias or a soft cap is given as a small functor. It is inserted into an optimized template and compiled at first use.
 
-## 35. The Chunked-Prefill Attention Kernel
+**Separate planning.** Before a step, the CPU distributes sequences of different lengths over thread blocks, so that all finish at the same time. The kernel itself then has fixed shapes and works with CUDA graphs. One plan serves all layers of a step.
 
-Chunked prefill (File 04 §7) splits a long prompt into chunks processed across steps, which shapes the attention kernel: when processing chunk `i`, the new chunk's queries must attend over *all previously-cached chunks* (`0..i-1`) plus the new chunk itself (causally). This is a **prefix-attention** kernel — `chunk_size` queries attending over `(cached_prefix + chunk_size)` keys, where the cached prefix is read-only (already in the paged cache) and the new chunk's K/V are freshly written. The kernel:
+The paper reports 29 to 69% lower inter-token latency than compiler-generated backends in serving, and 13 to 17% higher speed in parallel generation from the shared-prefix format.
 
-- Reads the cached prefix K/V (read-only, possibly shared prefix-cache blocks, File 03 §6) via the block table.
-- Reads/writes the new chunk's K/V.
-- Computes causal attention: the new queries attend over the full prefix (no causal restriction — all prefix tokens precede them) plus their causal portion of the new chunk.
-
-This is a generalization of the standard prefill kernel (where all queries are new and there's no cached prefix) and the decode kernel (where there's one query and a long cached prefix). FlashInfer's prefill wrapper (§6, File 09 §18) handles the prefix-plus-chunk causal attention via the varlen/`indptr` layout (§29), with the cached prefix and new chunk distinguished by the block table and position offsets (File 02 §19). The cumulative KV read grows with each chunk (chunk `i` reads `i × chunk_size` prefix tokens), which is the source of chunked prefill's slight prefill-throughput cost (File 04 §7.4) — the later chunks re-read more accumulated KV. The kernel correctly handling the prefix-plus-chunk attention is what makes chunked prefill possible at the kernel level; without a kernel that attends over cached-prefix-plus-new-chunk, you couldn't interleave bounded prefill chunks with decode (File 04 §7).
+**TRTLLM-gen.** FlashInfer also distributes NVIDIA's precompiled attention kernels, originally from TensorRT-LLM. On Blackwell they are the first choice of both engines for standard attention. They need no planning step on the CPU, support FP8 and FP4 caches, and require page sizes of 16 to 128.
 
 ---
 
-## 36. A100 vs H100 vs MI300X: Kernel Performance Compared
+## 12. Kernels for Multi-Head Latent Attention
 
-Concretely comparing the GPUs through the kernel lens (detail in File 16):
+In MLA (File 02 §2.4), all query heads of a token share one *latent* vector of 512 values, plus 64 for position. After the projections have been absorbed into the query, attention looks like multi-query attention with unusual dimensions: 128 query heads, a key of 576, and a value of 512.
 
-- **A100 SXM (80 GB, 2 TB/s, 312 TFLOP/s BF16):** FA-2 reaches ~70–75% of peak for attention; decode is bandwidth-bound at 2 TB/s. No FP8 tensor cores (INT8 for W8A8). The prior-generation workhorse, still widely deployed.
-- **H100 SXM (80 GB, 3.35 TB/s, 989 TFLOP/s BF16, 1979 FP8):** FA-3 reaches ~740 TFLOP/s via TMA/WGMMA/warp-specialization (§21); decode 1.67× faster than A100 (bandwidth ratio); FP8 doubles prefill compute and halves weight bytes. The current inference standard.
-- **H200 (141 GB, 4.8 TB/s, same compute as H100):** ~1.43× H100 decode throughput from bandwidth; the same kernels run faster. More capacity for KV / larger models.
-- **MI300X (192 GB, 5.3 TB/s, 1307 TFLOP/s FP16, 2614 FP8):** highest bandwidth → fastest decode in principle (1.58× H100), realized at ~1.2–1.4× due to kernel maturity (§8.2); huge 192 GB capacity fits 70B in FP16 on one GPU. Triton/HIP kernels at ~85–90% of CUDA maturity.
-- **B200 (Blackwell, 192 GB, ~8 TB/s, ~4500 TFLOP/s FP4):** next-gen — FP4 doubles compute over FP8, ~8 TB/s nearly doubles H100 decode bandwidth, NVLink 5.0 (1.8 TB/s) scales TP further. New FP4 kernels required (§28).
+Three consequences for kernels:
 
-The pattern across generations: **bandwidth grows** (faster decode, the bandwidth-bound phase, with the *same* kernels), **precision drops** (BF16→FP8→FP4, doubling compute and halving bytes each step, requiring *new* kernels), and **interconnect grows** (NVLink scaling TP). The kernels evolve to exploit each generation's features (FA-2 for A100, FA-3 for Hopper, FP4 kernels for Blackwell), but the roofline reasoning for *why* decode is bandwidth-bound and *why* lower precision helps stays constant (File 01 §2). An inference engineer choosing hardware reasons about the workload's bottleneck (decode-heavy → prioritize bandwidth/capacity, e.g. H200/MI300X; prefill/compute-heavy → prioritize FLOP/s and low precision, e.g. H100/B200 FP8/FP4) and whether the kernels for that hardware are mature (NVIDIA most mature, AMD ~85–90%, newest generations needing kernel updates). This hardware-kernel co-reasoning is developed further in File 16.
+- **K and V are the same data.** The value is the first part of the key. One load serves both.
+- **The head dimension is large.** Two tiles of 64 × 576 already fill much of the SMEM, and standard kernels compiled for `d ≤ 256` do not fit.
+- **Computation dominates** (§9.1).
 
----
+**FlashMLA** is DeepSeek's kernel. The published results on H800, a variant of the H100: up to **660 TFLOPS** in compute-bound and 3,000 GB/s in memory-bound settings. Alternatives exist in FlashInfer, FlashAttention, CUTLASS, TensorRT-LLM, and Triton.
 
-## 37. Why Two Kernel Regimes: Prefill vs Decode at the Kernel Level
-
-A unifying observation across this file: attention (and the whole forward pass) has two fundamentally different kernel regimes that require different optimization, mirroring the prefill/decode duality (File 01 §3).
-
-**Prefill kernels** process many tokens (the prompt or a chunk) against many keys — the operations are large GEMMs (matrix-matrix), compute-bound, with high arithmetic intensity. The optimization target is **tensor-core utilization**: large tiles, WGMMA, FP8 to raise the compute roofline, keeping the tensor cores saturated. The FA-3 prefill kernel, the prefill GEMMs, and the chunked-prefill prefix attention (§35) are all in this regime — make the matmuls big and efficient.
-
-**Decode kernels** process one token per sequence against the cached KV — the operations are GEMVs (matrix-vector), memory-bound, with arithmetic intensity ≈ 1 (File 02 §1.3). The optimization target is **bandwidth and reuse**: coalesced access (§30), GQA grouping (read each KV head once), reduce bytes (quantization, FP8 KV), split-K to fill the GPU at small batch (§24), and CUDA graphs to eliminate launch overhead (§15.2). The FlashInfer decode wrapper, the paged decode kernel, and the custom all-reduce are all in this regime — minimize and accelerate the memory traffic.
-
-These two regimes need different kernels (which is why FlashInfer has separate prefill and decode wrappers, §6), different tile strategies (large compute tiles vs bandwidth-optimized gather), and different optimizations (tensor-core utilization vs bandwidth/launch-overhead). A serving step mixing prefill and decode (continuous batching, §29) runs both regimes — often via a unified varlen kernel that handles each sequence's query length appropriately, or via separate kernels. Understanding which regime a kernel is in (from its arithmetic intensity / roofline position, §20) immediately tells you which optimizations apply — the single most useful kernel-level diagnostic. A prefill kernel below the compute roofline needs better tiling/precision; a decode kernel below the bandwidth roofline needs better coalescing/fewer bytes. Misapplying — trying to "add more FLOPs efficiency" to a memory-bound decode kernel — wastes effort; the regime dictates the lever.
+Prefill can choose. Either it expands the latent into ordinary K and V and uses a fast standard kernel, or it computes on the latent directly. Expanding costs an additional projection but fewer operations in attention, because `d` is 128 instead of 576. It pays when no long prefix is cached, since expanding a cached prefix of 50,000 tokens would have to be repeated in every request.
 
 ---
 
-## 38. Kernel Selection Decision Guide
+### 12.1 A case study: decoding from an FP8 latent cache
 
-Tying the file's kernels into practical selection (with File 06 §13, File 09 §7):
+DeepSeek published a detailed account of one kernel, and it shows how such work proceeds.
 
-- **Attention backend:** FlashInfer for production NVIDIA (paged, varlen, GQA-aware, fastest); FlashAttention for standard prefill; Triton for AMD ROCm or as a portable fallback; native paged as last-resort fallback; torch for debugging. Match the page size to the block size.
-- **MLA models (DeepSeek):** need MLA-aware attention (native MLA kernel for full benefit, or materialize-K/V fallback, §17).
-- **Speculative decoding:** need tree-attention kernels for tree speculation (§18).
-- **Quantization:** Marlin for GPTQ/AWQ W4A16 (§16.1), FP8 GEMM for W8A8/weight-FP8 on H100+ (§16.2) — both fuse dequant to realize the benefit.
-- **Always:** enable CUDA graphs for decode (§15.2), use fused kernels for norm/activation/RoPE/residual (§10), and the custom all-reduce for TP (§22).
+*The task.* For DeepSeek-V3.2, the latent cache was compressed. Per token and layer, 512 values are stored in FP8 with 4 scale factors, and the 64 positional values stay in BF16: 656 instead of 1,152 bytes. The kernel must convert them back to BF16 before the matrix product.
 
-The engines pick good defaults (FlashInfer + CUDA graphs + fused kernels + custom all-reduce on NVIDIA), so kernel selection is mostly automatic — the inference engineer's role is to verify the fast path is engaged (FlashInfer active, CUDA graphs not falling back to eager, NVLink used for collectives) and to profile (§12) when performance is below expectation, mapping the bottleneck to the responsible kernel and its regime (§37).
+*The analysis.* Count cycles per cached token on one SM, for a thread block that processes 64 of the 128 query heads:
+
+```
+matrix products:   64 · (576 + 512) · 2 / 4,096 operations per cycle     = 34 cycles
+conversion:        512 values, several steps each on ordinary units       = 50 cycles
+```
+
+The conversion is *slower than the attention itself*. The hardware of that generation cannot convert FP8 to BF16 directly. It takes a detour through two other formats and a multiplication. The kernel is neither limited by bandwidth nor by matrix units but by a detail that no roofline chart shows.
+
+*The idea.* Both halves of the 128 query heads need the same keys. So two thread blocks on neighbouring SMs form a cluster. Each converts *half* of the tokens and writes the result into its own shared memory and, at the same time, into that of its partner. Hopper's distributed shared memory makes this possible. Each block now spends 25 cycles on conversion, less than the 34 for the products.
+
+*The result.* From 250 to 410 TFLOPS on H800, without changing a single number of the output.
+
+The pattern is worth remembering: *estimate cycles per resource, find the unexpected limit, and look for work that is done twice.* An earlier generation would have had no means to share the result, and Blackwell has faster conversions. The best kernel for a task is therefore different on each generation.
 
 ---
 
-## 39. Closing
+## 13. Kernels for Sparse Attention
 
-The kernel layer is where the roofline becomes reality. FlashAttention's tiling and online softmax (§§2, 13) turned attention from `O(n²)`-memory-bound to linear, enabling long context; FA-2 and FA-3 (§§3–4, §21) extracted the GPU's compute through better partitioning and Hopper's async pipelining; FlashInfer (§6) specialized this for paged-KV serving; Marlin and FP8 kernels (§16) realized quantization's promise; fusion (§10) eliminated bandwidth-wasting round-trips; CUDA graphs (§15) and the custom all-reduce (§22) removed launch and collective overhead from the decode critical path. The two regimes — compute-bound prefill, memory-bound decode (§37) — require different kernels and optimizations, and the roofline (§20) tells you which applies. Beneath every algorithm (PagedAttention, RadixAttention, speculative decoding, quantization, MoE) and every architecture (Files 03–09) is a kernel that either realizes its benefit or squanders it — Marlin makes W4A16 fast or the generic path makes it slow; FlashInfer makes paged attention fast or the naive kernel makes it scattered; CUDA graphs make decode fast or launch overhead dominates. This is why the kernel layer, though the least visible, is decisive: it's the layer where bytes are actually moved and FLOPs actually computed, where the roofline limits are met or missed. With the kernels mapped, File 11 unifies the three layers — algorithms (the optimizations), architecture (keeping the GPU fed), and kernels (hitting the roofline) — into a measurement-driven performance and tuning methodology, turning the understanding built across Files 01–10 into the practical discipline of making a real deployment fast.
+DeepSeek Sparse Attention (File 02 §12) first scores all cached tokens with a cheap *indexer*, selects the best 2,048, and computes full attention only for those.
+
+**The indexer** multiplies small queries with one 128-dimensional key per cached token. This is a matrix product followed by a weighted sum, and DeepGEMM and the engines contain special kernels for it. At a context of 100,000 tokens in FP8, it reads 12.8 MB per layer, compared with 66 MB for the complete latent cache.
+
+**The selection** needs the top 2,048 of 100,000 scores per query. Sorting would be too expensive. Kernels use histograms or partial selection.
+
+**The gather.** The selected tokens lie at arbitrary positions, and each must be loaded individually. The kernel reads 2,048 separate vectors of 656 bytes. TMA is made for regular tiles and is of little use here. A producer warp group therefore copies tokens one by one into SMEM, where the consumers find a dense tile.
+
+FlashMLA reports up to 640 TFLOPS in prefill and 410 TFLOPS in decoding on H800 for this kernel, and up to 1,450 TFLOPS in prefill on B200. The lower rate in decoding shows the price of irregular access. Since only 2,048 instead of 100,000 tokens are processed, it is an excellent bargain nevertheless.
+
+DeepSeek gives a useful equivalence: with 2,048 selected tokens, the sparse kernel takes about as long as the dense one with a context of 3,000. Below 3,000 tokens, sparse attention brings nothing. At 100,000, it is more than 30 times faster, minus the cost of the indexer.
+
+**A rule for reading such numbers:** *TFLOPS measure how busy the hardware is, not how fast the model runs.* A sparse kernel with half the TFLOPS and 2% of the work wins easily.
 
 ---
 
-## 40. Appendix: Causal-Mask Optimization in the Prefill Kernel
+## 14. Kernels for Recurrent Layers
 
-A kernel-level detail with real performance impact: in causal prefill attention, token `i` attends only to tokens `0..i`, so the score matrix is lower-triangular — the upper triangle is masked out (File 02 §1.2). A naive kernel computes the full `n×n` scores then masks the upper half, wasting ~half the compute on entries that become zero. An optimized FlashAttention prefill kernel **skips** the tiles that are entirely in the upper triangle (where all entries would be masked): for a Q tile of rows `[r0, r1]` and a K tile of columns `[c0, c1]`, if `c0 > r1` (the K tile is entirely "in the future" of the Q tile), the kernel skips it — no computation. Only tiles on or below the diagonal are processed, with the diagonal tiles applying the partial causal mask within them. This roughly **halves** the prefill attention compute (skipping the upper triangle), a significant saving since prefill is compute-bound and attention is a meaningful fraction of it. FlashAttention/FlashInfer implement this tile-skipping; it's why the realized prefill attention FLOPs are about half the dense `n²` (only the lower triangle is computed). For the chunked-prefill prefix attention (§35), the cached-prefix portion is *not* causally masked (all prefix tokens precede the new queries), so those tiles are fully computed, while the new-chunk portion is causal (tile-skipped) — the kernel handles the mixed mask correctly. This causal-skip optimization, combined with the IO reduction (§13.1), is why FlashAttention prefill is both compute-efficient (skip the upper triangle) and memory-efficient (no `n×n` materialization) — two distinct wins from the tiled formulation. It's a small example of how kernel-level awareness of the problem structure (the causal mask) translates directly to a ~2× compute saving that a structure-unaware kernel leaves on the table.
+Gated DeltaNet, Kimi Delta Attention, and Mamba layers (File 02 §12) replace the cache by a state matrix per head, for example 128 × 128. For each token, the state is updated by a product of vectors and read by a multiplication with the query.
 
-The broader lesson, closing the file: kernels that *understand the structure* of the computation — the causal mask (skip the upper triangle), GQA (read each KV head once), the sparsity of quantized weights (fuse dequant), the tree structure of speculation (tree mask), the raggedness of the batch (varlen) — beat structure-unaware kernels by large factors. The structure is in the algorithm and the model; realizing the benefit requires a kernel that exploits it. This is the deepest reason the kernel layer matters and the reason it co-evolves with the algorithms and architectures above it: each new structural idea (paged KV, low-rank MLA, tree speculation, MoE routing) needs a kernel that understands and exploits that structure to realize its theoretical benefit. The kernel is where structure becomes speed.
+*In decoding*, this is a small operation on each sequence's state: read, update, write. For a batch of 256 sequences and 32 heads, `256 · 32 · 64 KB = 537 MB` per layer pass through the HBM in both directions. The layer is limited by bandwidth, but at constant cost per token whatever the context length.
 
-This principle also explains the field's trajectory: as new structural ideas emerge (the next attention variant, the next quantization format, the next speculative scheme), the kernel layer must follow, and there is often a lag between an algorithm's publication and a kernel that realizes its benefit at the roofline. MLA's native kernel (§17), FP4 GEMMs (§28), and tree-attention (§18) are all examples where the structural idea preceded the optimized kernel, and the engines' performance on those features improved as the kernels matured. For the inference engineer, this means that a new model or technique may underperform initially not because the idea is flawed but because its kernel is immature — and that performance will improve as the kernel catches up, often dramatically (as FlashInfer did for paged attention, or Marlin for W4A16). Tracking the kernel maturity for a given feature on given hardware is therefore part of capacity and performance planning: the same model can serve very differently depending on whether its attention variant, quantization, and the hardware's precision formats have mature, roofline-hitting kernels. The kernel layer is not static — it is where much of the field's ongoing performance improvement happens, generation after generation, structural idea after structural idea, each new kernel closing the gap between an optimization's theoretical promise and its realized speed. In that sense the kernel layer is the field's perpetual frontier — the algorithms and architectures set the agenda, and the kernels, generation after generation, deliver on it, which is why an inference engineer who can read a roofline, profile a kernel, and reason about coalescing, occupancy, and fusion holds a skill that stays valuable across every hardware generation and every new model architecture, long after any specific kernel is superseded. Those reasoning skills — not memorized kernel names — are the durable takeaway of this file, just as the cost models, not memorized flags, were the takeaway of the architecture and scheduling files: the specifics churn, the principles endure, and the engineer who holds the principles can re-derive the specifics for whatever comes next. That is the through-line of this entire database, and the kernel layer — closest to the silicon, furthest from the abstractions — is where it is most concretely true — every microsecond traceable to a kernel, every kernel to a roofline, every roofline to the immutable physics of memory bandwidth and arithmetic intensity that this database began with in File 01. The kernels change; the physics does not — and that is precisely why the roofline remains the inference engineer's most trustworthy guide across every kernel, every architecture, and every hardware generation this database describes — and across whatever new ones the field invents next, since the physics it encodes does not change even as the silicon and the software around it relentlessly do.
+*In prefill*, the update is sequential by nature. Chunked formulations process blocks of tokens with matrix products and pass only the state from block to block. Good implementations reach high matrix utilization, but the choice of block size affects rounding, and therefore results may differ slightly between chunk sizes.
+
+These kernels are recent. vLLM uses libraries such as FlashKDA and its own kernels, and SGLang has CuTe DSL and Triton versions. Large improvements between releases are still normal here.
+
+*A comparison for one layer and one request.* A Gated DeltaNet layer with 32 heads reads and writes a 2.1 MB state per token: 4.2 MB of traffic. A full attention layer with 2 KV heads of 256 dimensions reads `2 · 2 · 256 · 2 = 2 KB` per cached token. The two are equal at about 2,000 tokens of context. Below that, the recurrent layer is the *more* expensive one. At 100,000 tokens, it is 50 times cheaper. Hybrid models pay off for long contexts, and the crossover can be computed on the back of an envelope.
+
+---
+## 15. Reading a Compressed KV Cache
+
+Quantized caches (File 13) shift work into the attention kernel.
+
+**FP8.** K and V are stored with 8 bits and a scale per tensor or per token. The kernel either converts to BF16 while loading, which halves HBM traffic and leaves arithmetic unchanged, or it computes in FP8 directly, which also doubles the matrix speed but needs FP8 queries and careful scaling. For GQA decoding, both are equally fast, since bandwidth is the limit.
+
+Consider the ratio of costs. For 256 requests with 4,000 tokens in the example of §26, FP8 instead of BF16 saves 157 µs per layer or 12.5 ms per step, more than a third of the step time. No other single change to that system would achieve as much.
+
+**FP4.** On Blackwell, values are stored in NVFP4 blocks: 16 values of 4 bits plus one shared scale of 8 bits, that is 4.5 bits per value. The scale differs from block to block, so accuracy is much better than with plain 4-bit storage.
+
+**Rotation-based formats.** Below 4 bits, outliers become the main problem. TurboQuant and AMD's Octave KV rotate each vector with random signs and a Hadamard transform before quantizing, which makes its values nearly Gaussian. Then a fixed codebook with 8 levels, 3 bits, suffices for most dimensions. The kernel must decode the codes on the fly, and on AMD it does so with native assembly-level kernels for each GPU generation.
+
+The gain is largest exactly where §9 located the bottleneck: decoding with long contexts and few KV heads. The *cost* is quality, which has to be measured on long-context tasks and not on perplexity (File 13).
+
+---
+
+## 16. Matrix Multiplication for Linear Layers
+
+### 16.1 Two regimes again
+
+A linear layer multiplies a batch of `B` token vectors with a weight matrix. Per weight, it computes `2·B` operations and reads one weight:
+
+```
+intensity = 2·B / (bytes per weight)
+```
+
+In prefill with `B = 8,192`, it is limited by computation in every format. In decoding with `B = 64` in BF16, it is 64 FLOP per byte, far below the ridge, and the time equals that for reading the weights. The crossover on an H100 lies at about 300 tokens for BF16 weights and BF16 computation. In FP8 it is again about 300, because halving the bytes and doubling the speed cancel out.
+
+### 16.2 Kernels by format
+
+| Format | Kernel idea | Implementations |
+|---|---|---|
+| BF16 | Standard GEMM | cuBLAS through PyTorch |
+| FP8 weights and activations | Native FP8 matrix units, accumulation in FP32 | cuBLAS/oneDNN paths, CUTLASS, DeepGEMM |
+| NVFP4, MXFP4 weights and activations | Native FP4 units on Blackwell, one scale per 16 or 32 values | CUTLASS, TRTLLM-gen, DeepGEMM |
+| FP4 weights, FP8 activations | Mixed matrix instruction | DeepGEMM, CUTLASS |
+| INT4 weights, 16-bit activations | Decompress inside the kernel | Marlin, Humming |
+
+**Marlin's lesson.** Weights with 4 bits are no advantage if a first kernel expands them to 16 bits in HBM and a second one multiplies. Marlin loads compressed tiles, expands them in registers during the matrix product, and overlaps both. HBM traffic falls by a factor of almost four, and with it the time per decode step in the bandwidth-limited regime. In prefill, nothing is gained, since the computation runs in 16 bits. *Weight-only quantization accelerates decoding, and only quantized activations accelerate prefill.*
+
+**The two FP4 formats.** An FP4 number has one sign bit, two exponent bits, and one mantissa bit (E2M1). It can represent only 0, 0.5, 1, 1.5, 2, 3, 4, and 6, with sign. All usefulness comes from the scale factors:
+
+| | Block | Scale per block | Bits per value |
+|---|---|---|---|
+| MXFP4 | 32 values | 8-bit power of two (E8M0) | 4.25 |
+| NVFP4 | 16 values | FP8 (E4M3), plus one FP32 scale per tensor | 4.5 |
+
+*An example.* Sixteen weights with a maximum of 0.93. NVFP4 chooses the scale `0.93 / 6 = 0.155`. The weight 0.41 becomes `0.41 / 0.155 = 2.65`, rounded to 3, and is read back as 0.465. MXFP4 can only use powers of two. The smallest scale that covers 0.93 is `0.25`, and `0.41 / 0.25 = 1.64` becomes 1.5, read back as 0.375. In general, a scale restricted to powers of two wastes up to half of the range. The errors look frightening for a single weight and average out over thousands of terms, provided that the largest activations are treated with care (File 06 §8).
+
+**Block scales.** FP8 checkpoints of the DeepSeek type have one scale per block of 128 × 128 weights and per 128 activation values. The kernel multiplies partial products by the scales before accumulating them. DeepGEMM was written for this format and reaches 1,550 TFLOPS on H800.
+
+### 16.3 Tile sizes and padding
+
+Matrix instructions on Hopper process 64 rows at once, and on Blackwell 128. A batch of 65 tokens needs two tiles on Hopper, and the second is almost empty. This matters little for dense layers with hundreds of tokens, and very much for experts, as the next section shows.
+
+---
+
+## 17. Mixture-of-Experts Kernels
+
+### 17.1 The steps
+
+An MoE layer takes `B` token vectors, sends each to `k` of `E` experts, and adds up the results:
+
+```
+router scores → top-k → group tokens by expert → multiply with W1 of each expert
+→ activation → multiply with W2 → restore the order → weight and sum
+```
+
+With one kernel launch per expert, a layer of 256 experts would need 256 launches of tiny products. **Fused** kernels handle all experts in one launch. Token indices are sorted by expert, and each thread block processes a tile of up to 64 or 128 tokens that belong to *one* expert.
+
+### 17.2 The small-group problem
+
+With 1,000 tokens in the batch, `k = 8`, and 256 experts, each expert receives 31 tokens on average. A Blackwell tile of 128 rows is three quarters empty:
+
+```
+1,000 · 8 / 256 = 31 tokens per expert    →    utilization 31/128 = 24%
+```
+
+For decoding this is usually acceptable, since reading the expert weights takes longer than the computation anyway. For prefill, a batch of 16,384 tokens gives 512 per expert, and the tiles are full. This is a further reason why MoE models profit so much from large batches (File 05 §15).
+
+Some kernels provide smaller tile variants for sparse groups, called *low M* in the code. With tiles of 32 rows, utilization in the example rises from 24% to 97%, at the price of less efficient reuse of the weights in SMEM.
+
+**Imbalance.** Averages hide the distribution. If one expert receives 400 tokens and another none, the first needs four tiles and the second is skipped. On one GPU this is harmless, because thread blocks take work from a common list. Across GPUs, the one with the popular experts finishes last, and all others wait. This is a problem for placement (EPLB, File 05 §14) and not for the kernel.
+
+### 17.3 With expert parallelism
+
+When experts are distributed over GPUs, dispatch and combination are added (File 05 §12). Engines describe a complete MoE operation as a combination of exchangeable parts. In vLLM's modular kernel there are three: *prepare and finalize* (quantize, dispatch, combine), *experts* (the two products and the activation), and *weight and reduce*.
+
+Two activation formats link them. In the *contiguous* format, received tokens lie one after another with their expert numbers. In the *batched* format, there is a fixed buffer for each expert, `[experts, max tokens, hidden]`, partly empty. The first wastes no memory. The second has a fixed shape, as required by CUDA graphs and low-latency communication, and is used for decoding.
+
+### 17.4 Mega MoE
+
+The latest step merges *communication and computation* into one kernel. DeepGEMM's **Mega MoE** reads tokens from other GPUs over NVLink while it is already multiplying those that have arrived, and writes results back while the rest is still being computed. In separate kernels, the matrix units wait during dispatch and the links wait during computation. In the fused kernel, both run at the same time. It is the principle of FlashAttention-3 applied to an entire rack: specialists for transport and for computation, connected by small buffers.
+
+**An estimate.** 4,096 tokens per GPU, 8 experts each, a hidden size of 6,144 in FP8. Each GPU sends and receives `4,096 · 8 · 6,144 = 201 MB`. At 900 GB/s of NVLink on B200, dispatch takes 224 µs, and combination with BF16 results takes twice as long. The expert products need `32,768 tokens · 2 · 44 million weights = 2.9 · 10¹²` operations, or 640 µs at 4.5 PFLOPS. Executed one after another, that is 1.3 ms. If transport is hidden completely behind the computation, it is 0.67 ms. *For large MoE prefill, communication is as expensive as computation, and overlapping can approach a factor of two.*
+
+The limits are clear as well. The GPUs must be connected by NVLink with shared memory access, and the kernel is tied to particular hardware and formats.
+
+---
+
+## 18. Fusing the Small Operations
+
+Between the large products lie normalization, rotary embedding, activation, quantization, and residual addition. Each reads and writes a tensor of `B · hidden` elements. In decoding, each needs only 1 to 3 microseconds on the GPU, but there are about ten per layer and 800 per step for 80 layers. Even with CUDA graphs, small kernels leave gaps while the GPU switches from one to the next.
+
+**Fusion** merges neighbours. vLLM does this in `torch.compile` passes and publishes indicative gains:
+
+| Fusion | End-to-end gain |
+|---|---|
+| All-reduce + RMSNorm (+ quantization) | 5–20%, small batches |
+| Attention output + quantization | 3–7% |
+| RoPE + KV cache write (ROCm) | 2–4% |
+| Q/K norm + RoPE | 2–3% |
+| RMSNorm + quantization | 1–4% |
+| Activation + quantization | 1–4% |
+
+SGLang writes such kernels by hand, model by model. Its kernel directory reads like a history of architectures: fused query-key normalization with RoPE and cache write for one family, a different one for the next. FlashMLA goes furthest: normalization, RoPE, attention, inverse RoPE, and conversion to FP8 in a single kernel.
+
+The trade-off is maintenance. Every new architecture breaks some fusions, and performance is lost silently. *If a new model is slower than an older one of the same size, missing fusions are the first suspect.*
+
+---
+
+**Launch overhead and gaps in numbers.** Suppose a layer has 12 kernels, of which 4 are large.
+
+| | 8 small kernels separate | Fused into the large ones |
+|---|---|---|
+| Large kernels, 8B model on B200 | 32 µs | 34 µs |
+| Small kernels | 8 · 1.5 = 12 µs | 0 |
+| Gaps between kernels, about 1 µs each in a graph | 12 µs | 4 µs |
+| **Per layer** | **56 µs** | **38 µs** |
+
+One third of the time disappears without any arithmetic becoming faster. For a 70B model with 270 µs per layer, the same fusion would save 7%. This is why publications about small models emphasize fusion and those about large models emphasize communication.
+
+---
+
+## 19. Communication Kernels
+
+Under tensor parallelism, a decode step contains two all-reduces per layer, each with `B · hidden` elements. For 256 tokens and a hidden size of 8,192, this is 4 MB in BF16.
+
+NCCL is built for large messages and general topologies, and each call has some microseconds of overhead. Within an NVLink domain, engines do better by writing kernels that access the memory of other GPUs directly. Every GPU writes its part into its neighbours' buffers and adds what it receives. Synchronization is done by flags in GPU memory, without the CPU. Such kernels can be recorded in CUDA graphs and combined with the operations that follow, as the first line of the table in §18 shows: the sum, the residual addition, and the normalization are executed in one pass over the data.
+
+For larger messages, above roughly 64 MB with two GPUs on current hardware, the advantage disappears, and the standard library is used.
+
+The newest kernels overlap the *matrix product* with the reduction. As soon as the first rows of the product are ready, they are sent. SGLang's directory contains several such variants (`cutlass_gemm_reduce_scatter`, `cutlass_all_gather_gemm`).
+
+---
+
+## 20. Sampling Kernels
+
+Logits have `B · vocabulary` elements: 512 × 200,000 in FP32 are 410 MB, more than the KV reads of a layer. Operations on them are not free.
+
+- **Greedy:** a maximum per row. About 0.2 ms.
+- **Top-p and top-k:** a full sort of each row is expensive. Specialized kernels find a threshold by histogram or selection.
+- **Drawing:** instead of building a cumulative sum and searching in it, one adds Gumbel noise to the logits and takes the maximum. This parallelizes perfectly.
+- **Masks:** grammar bitmasks of 25 KB per row are expanded on the fly.
+
+For large models, this is 1% of the step. For a 1B model with a vocabulary of 200,000 entries, sampling and the LM head can take a third.
+
+---
+
+**Under tensor parallelism,** each GPU holds the logits for a slice of the vocabulary. Collecting all slices on every GPU moves `B · vocabulary` values. For top-k sampling, it is enough that each GPU contributes its own best `k`: with `k = 50` and 4 GPUs, 200 instead of 200,000 values per row. Penalties and grammar masks must then be applied to the slices *before* the selection.
+
+**In prefill,** only the last position of each prompt needs logits. Computing them for all positions of a 100,000-token prompt would produce 80 GB. Engines select the last hidden state before the LM head. Requests for prompt log-probabilities break this optimization, which is why they are slow and may cause out-of-memory errors.
+
+### 20.1 Kernels that only copy
+
+Not all kernels compute. The memory system needs a few that only move data, and they can become bottlenecks of their own:
+
+- **Copy-on-write and forks** duplicate a block within the GPU at the full HBM rate. A 5 MB block takes 3 µs.
+- **Gathering for offload.** A block's KV is spread over 80 layers. Before the transfer to the host, a kernel packs the pieces into one contiguous buffer, because 160 small DMA transfers would be far slower than one large one.
+- **Layout conversion** is needed when prefill and decode servers differ in TP size or page format (File 03 §18).
+- **State snapshots** for recurrent layers move 75 MB per request in the example of File 08 §16: 45 µs within the GPU, and 1.5 ms to the host.
+
+They run on separate CUDA streams and overlap with computation, but they share the HBM bandwidth with it. An offloading system that moves 50 GB/s takes 1.5% of an H100's bandwidth, which is harmless.
+
+---
+
+## 21. How Kernels Are Written
+
+| Tool | Level | Compilation | Used for |
+|---|---|---|---|
+| CUDA C++ | Threads and instructions | Ahead of time or through runtime compilation | Small custom operations, communication |
+| CUTLASS and CuTe | C++ templates for tiles, layouts, copies, matrix instructions | Slow, a minute per kernel | FlashAttention-3, FlashInfer parts, GEMMs |
+| CuTe DSL | The same concepts in Python | Seconds, at run time | FlashAttention-4, MLA and Mega MoE variants |
+| DeepGEMM's own framework | Compact C++ | At run time | GEMM, MoE, indexer |
+| Triton | Tiles in Python; the compiler assigns threads | At run time | Portable kernels, new features, AMD |
+| Helion | PyTorch-like loops, compiled to Triton and others | At run time, with automatic tuning | Fusions in vLLM |
+
+**Triton in brief.** One writes the program for a tile and not for a thread:
+
+```python
+@triton.jit
+def add_scaled(x_ptr, y_ptr, out_ptr, a, n, BLOCK: tl.constexpr):
+    start = tl.program_id(0) * BLOCK
+    idx   = start + tl.arange(0, BLOCK)
+    mask  = idx < n
+    x = tl.load(x_ptr + idx, mask=mask)
+    y = tl.load(y_ptr + idx, mask=mask)
+    tl.store(out_ptr + idx, a * x + y, mask=mask)
+```
+
+`tl.dot` multiplies tiles on tensor cores. The compiler decides how warps cooperate, when data goes through SMEM, and how instructions are scheduled. This makes Triton productive and portable, and it also limits what can be achieved on the newest hardware. FlashAttention-4 is 2.1 to 2.7 times faster than Triton on a B200. On older GPUs, the difference is much smaller.
+
+(Triton the kernel language, from OpenAI, has nothing to do with NVIDIA's *Triton Inference Server*, which was renamed NVIDIA Dynamo Triton in 2025.)
+
+**The trend is towards compilation at run time.** The number of combinations of attention type, dtype, page size, head dimension, and GPU has grown so much that shipping all of them precompiled would take gigabytes. The price is paid by the user, in the form of a slow first start.
+
+---
+
+## 22. Tuning and Compile Caches
+
+A Triton kernel for MoE layers has a dozen parameters: tile sizes in three dimensions, warps, pipeline stages. The best values depend on the GPU, the shape, and the number of tokens. `@triton.autotune` tries configurations at first use and remembers the fastest.
+
+*What is being tuned?* Consider the tile height `M` for an MoE kernel. With 31 tokens per expert, `M = 32` fills the tile, and `M = 128` is mostly empty. With 512 tokens per expert, `M = 128` needs a quarter of the thread blocks and reuses each weight tile four times as often. No single value is right for a server that alternates between decode steps of 200 tokens and prefill steps of 16,000. Good configuration files therefore contain a table: token count → parameters.
+
+In a server, tuning at run time is dangerous. The first request of a new shape would take seconds, and different ranks could select different configurations. Engines therefore ship **tuned configuration files** per GPU model and matrix shape. If none exists for your combination, a default is used and a message appears in the log, such as "Using default MoE config. Performance might be sub-optimal!". On a new GPU or an unusual model, running the tuning script once can bring 10 to 30%.
+
+**Caches.** Triton, `torch.compile`, CuTe DSL, FlashInfer, and DeepGEMM each keep compiled kernels in their own directory, typically under the user's cache directory. Containers begin with an empty one. Fill the caches during image construction, or mount a persistent volume (File 19). A start that would take ten minutes then takes one or two.
+
+---
+
+## 23. AMD GPUs
+
+### 23.1 Hardware
+
+| | MI300X | MI355X | H100 for comparison |
+|---|---|---|---|
+| Architecture | CDNA3 | CDNA4 | Hopper |
+| Compute units | 304 | 256 | 132 SMs |
+| Local memory per unit | 64 KB | 160 KB | up to 228 KB |
+| Large on-chip cache | 256 MB Infinity Cache | 256 MB | 50 MB L2 |
+| Device memory | 192 GB, 5.3 TB/s | 288 GB, 8 TB/s | 80 GB, 3.35 TB/s |
+| FP16 dense | 1.3 PFLOPS | 2.5 PFLOPS | 1.0 PFLOPS |
+| FP8 dense | 2.6 PFLOPS | about 5 PFLOPS | 2.0 PFLOPS |
+
+A compute unit corresponds roughly to an SM but is smaller. MI300X consists of eight compute dies with 38 units each, and access to memory attached to another die takes longer. Kernels that keep data and computation on the same die run faster.
+
+The smaller local memory is the main difference for attention. A tile that fits into 228 KB does not fit into 64 KB, so tiles are smaller and operands are loaded more often. MI355X more than doubles the local memory, which makes it much easier to use efficiently.
+
+**What the numbers mean for decode attention.** By the reasoning of §9.1, GQA decoding follows memory bandwidth. MI300X should be 1.6 times faster than H100, and MI355X as fast as B200. Early software did not reach this. A decode kernel with small tiles and without background copies achieved perhaps half of the available bandwidth. Today's native kernels come close, and the advantage in memory capacity has always been real.
+
+### 23.2 Software
+
+HIP is a dialect of CUDA C++, and most simple kernels compile after renaming. Kernels that depend on the instruction set, such as those with TMA or warp-group instructions, must be rewritten. Three sources provide them:
+
+- **Triton** compiles for AMD and was the first backend to work.
+- **AITER** is AMD's library with tuned attention, GEMM, and MoE kernels. Both engines use it.
+- **Native backends** written by the community, such as the 3-bit cache of §15.
+
+Two years ago, AMD support meant "it runs". Today both projects test AMD GPUs in continuous integration, and AMD publishes competitive results for selected models. The remaining gap is *breadth*: a new architecture or a new fusion usually appears on NVIDIA first. Before you buy, test *your* model with *your* quantization and current software (File 16).
+
+---
+
+### 23.3 Accelerators without kernels
+
+Google's TPUs and AWS Trainium are programmed mainly through *compilers*. The model is a graph, and the compiler decides about tiling, fusion, and memory movement. Matrix units are larger (a systolic array instead of many small cores), and shapes must be known in advance. The paged attention of an inference engine is then expressed as gather operations on fixed-size arrays, with padding to a few sizes. Where the compiler does not generate good code, the vendors provide a second level: Pallas on TPU, and the Neuron Kernel Interface on Trainium, which resemble Triton in spirit. The reasoning of §3 and §9 remains valid there: intensity is a property of the *algorithm*, and only the ridge moves.
+
+---
+
+## 24. Numerics and Determinism
+
+**Accumulation.** Matrix units multiply in BF16 or FP8 but add in FP32. Without this, sums over thousands of terms would lose all precision.
+
+**Order matters.** `(a + b) + c` differs from `a + (b + c)` in floating point. The order in which a kernel adds depends on tile sizes, the number of partitions, and thus on *batch size and context length*. Two runs of the same prompt in different company produce slightly different logits. At temperature zero, a difference of `10⁻³` can flip a decision between two nearly equal tokens, and from there the texts diverge.
+
+**Batch-invariant kernels** always reduce in the same order, regardless of the batch. vLLM offers `VLLM_BATCH_INVARIANT=1`, SGLang `--enable-deterministic-inference`. They cost throughput, since faster kernels and several optimizations have to be switched off. How much depends on model and backend, so measure it. RL and debugging justify them. For ordinary serving, they are rarely worth it.
+
+**An experiment that everyone should do once.** Send the same prompt at temperature zero 100 times, first alone, then mixed with random traffic. Alone, all 100 answers are usually identical. In the mixture, several variants appear, each perfectly sensible. Nothing is broken. This is important to know before a user reports "the model is not deterministic", and before you write tests that compare whole strings. Compare instead the first few tokens, log-probabilities with a tolerance, or the score over a data set.
+
+**What is normal?** Different backends agree to about `10⁻²` in logits in BF16. Evaluation scores should not differ beyond statistical noise. If switching the attention backend changes a benchmark by several points, one of the backends has a bug or an unsuitable scale factor, and this should be reported.
+
+---
+
+## 25. How the Engines Choose
+
+### 25.1 vLLM
+
+For each configuration, vLLM walks through a priority list and takes the first backend whose checks pass (head size, dtype, cache format, block size, hardware).
+
+| Hardware | Standard attention | MLA |
+|---|---|---|
+| Blackwell | FlashInfer (TRTLLM-gen), FlashAttention-4, Triton | FlashInfer, TokenSpeed, CUTLASS, FlashAttention, FlashMLA, Triton |
+| Hopper | FlashAttention-3, FlashInfer, Triton | FlashAttention, FlashMLA, FlashInfer, Triton |
+| Older NVIDIA | FlashAttention-2, FlashInfer, Triton | Triton |
+| AMD | ROCm and AITER backends, Triton | AITER, Triton |
+
+Sparse MLA has its own list, which even depends on the number of query heads and the cache format. `--attention-backend NAME` overrides the choice. If the named backend does not support the configuration, vLLM stops with a list of reasons. The environment variable `VLLM_ATTENTION_BACKEND` of earlier versions no longer exists.
+
+### 25.2 SGLang
+
+SGLang decides separately for prefill and decoding (File 09 §15). MoE and communication kernels have their own switches in both engines: `--moe-backend` in vLLM, `--moe-runner-backend` and `--moe-a2a-backend` in SGLang.
+
+### 25.3 When to override
+
+Rarely. Valid reasons are: a bug in the default, a measured advantage on your workload, a feature that only one backend supports, or a comparison to find the source of an error. Write down *why* you set the option, and test it again with every upgrade, because defaults improve and overrides stay.
+
+---
+
+## 26. One Layer, Kernel by Kernel
+
+The 70B model of File 09 §31: FP8 weights, 4 H100, a decode step with 256 requests and 4,000 tokens each, FP8 cache. Per GPU and layer:
+
+| Kernel | Limiting factor | Ideal time |
+|---|---|---|
+| RMSNorm + quantization | Launch and bandwidth | 2 µs |
+| QKV projection | Weights: 21 MB | 6 µs |
+| RoPE, cache write | Bandwidth | 2 µs |
+| **Attention** | **KV: 524 MB** | **157 µs** |
+| Output projection | Weights: 17 MB | 5 µs |
+| All-reduce + norm | Latency, 4 MB | 25 µs |
+| Gate and up projection | Weights: 117 MB | 35 µs |
+| Activation | Bandwidth | 2 µs |
+| Down projection | Weights: 59 MB | 18 µs |
+| All-reduce + norm | Latency, 4 MB | 25 µs |
+| **Sum** | | **277 µs** |
+
+Times 80 layers: 22 ms, in agreement with the estimate of File 09. What does the table teach?
+
+- Attention takes more than half, and all of it is reading KV. A kernel with better arithmetic would change nothing.
+- Shorter contexts change the ranking. At 500 tokens per request, attention falls to 20 µs, and the MLP dominates.
+- For 32 requests instead of 256, attention falls to 20 µs as well, and everything else stays. The step takes 11 ms instead of 22, for one eighth of the throughput.
+- The small kernels are invisible here. In an 8B model on one B200, they would account for a quarter of the time.
+
+In matrix operations, 256 tokens on 214 million weights per GPU are `1.1 · 10¹¹` operations or 55 µs at 1,979 TFLOPS, slightly less than the 64 µs for reading the weights. At this batch size, the MLP stands exactly at its ridge.
+
+---
+
+## 27. Profiling
+
+Work from the outside in.
+
+**Step 1: is it a kernel problem at all?** Compare the measured step time with the estimate from §26. If the GPU is idle between steps, go to File 09 §6.
+
+**Step 2: which kernels?** A trace shows the time per kernel and the gaps between them.
+
+| Tool | Shows |
+|---|---|
+| PyTorch profiler, viewed in Perfetto | Kernels with their Python origin. Available on running servers through `/start_profile` |
+| `nsys` | System timeline: CPU, launches, kernels, communication, with little overhead |
+| `nsys` with layer annotations | The same, grouped by model layer (`--enable-layerwise-nvtx-marker` in SGLang) |
+| AMD `rocprofv3`, ROCm Systems Profiler | The equivalents on AMD |
+
+**Step 3: why is this kernel slow?** `ncu` (Nsight Compute) replays a single kernel and reports where cycles go: memory bandwidth used, tensor core utilization, waiting reasons, load on L2. Its roofline chart places the kernel under the two limits of File 01. Never run it on a whole server. It slows kernels down by orders of magnitude.
+
+**Typical findings**
+
+| Finding | Interpretation |
+|---|---|
+| HBM bandwidth 80–90%, tensor cores 5% | Normal for GQA decoding. Reduce bytes |
+| Tensor cores 60–75% | Normal for prefill. Little to gain |
+| Both low, with waiting on barriers | Load imbalance or missing overlap |
+| Many launches below 3 µs | Missing fusions or graphs |
+| One rank longer than the others | Expert imbalance, or a slow GPU |
+| Same kernel, very different durations | Clock throttling, or varying shapes |
+
+**GPU utilization in `nvidia-smi` is not such a finding.** It reports the share of time in which *some* kernel was running. A kernel that uses 3% of the hardware counts as 100%.
+
+---
+
+### 27.1 An example of a diagnosis
+
+*(The figures are illustrative.)* A new 30B MoE model decodes at 41 ms per step on one H100, although a similar older model needs 24 ms.
+
+1. **Estimate.** Weights per step 6 GB in FP8, counting all experts that are touched, and KV 40 GB at this batch and context: 14 ms. 41 is far away from it.
+2. **Trace.** The attention kernel takes 11 ms, as expected. The MoE kernel takes 9 ms. Between them there are 620 launches of small kernels per step with a total of 14 ms, half of it gaps.
+3. **Compare with the older model.** There, query-key normalization, RoPE, and the cache write are *one* kernel per layer. In the new model, they are seven. Its normalization uses a different epsilon position, so the fusion pattern does not match.
+4. **Second finding.** The log contains the message about the default MoE configuration. Tuning reduces that kernel from 9 to 7 ms.
+5. **Fix.** A pattern for the new normalization brings 9 ms. Together: 30 ms. The rest is the head dimension of 192, for which only a generic variant of the attention kernel exists.
+
+The case is typical: no single error, but three missing specializations. It also shows why "supported" and "fast" are different statements about a new model.
+
+---
+
+## 28. Measuring Kernels Correctly
+
+- **Synchronize.** Launches return immediately. Without `torch.cuda.synchronize()` or events, you measure the launch.
+- **Warm up.** First calls include compilation and tuning.
+- **Use realistic shapes.** A kernel that wins with 32 sequences of equal length may lose with 256 of different lengths. Use a real distribution of lengths, and real page tables with scattered pages.
+- **Vary one dimension at a time.** Plot time against context length, batch size, and page size separately. Steps in the curve reveal tile boundaries, and a sudden bend shows where another resource takes over.
+- **Fix the clocks** or at least watch them. A hot GPU may run 10 to 15% slower than a cool one.
+- **Compare time, not TFLOPS** (§13).
+- **Then measure the server.** A kernel that is 30% faster and accounts for 20% of the step brings 5%. Amdahl's law has ended many kernel projects.
+
+---
+
+## 29. Choosing Hardware With Kernels in Mind
+
+- **New GPUs start slowly.** In the first six to twelve months, new hardware runs with old kernels. Vera Rubin systems shipped in the second half of 2026, and as with Blackwell before, a large part of their potential will arrive as software updates.
+- **Formats need kernels.** Rubin's 35 PFLOPS per GPU are FP4 dense performance. A model that you may only run in BF16 sees 4.
+- **Architectures need kernels.** For a new model with a new attention type, ask which backend exists on your hardware *today*. A Triton fallback can be two to three times slower than the published numbers.
+- **Consumer GPUs** have the same instruction set as data-center GPUs of their generation, but smaller caches and memory. Some precompiled kernels exclude them.
+
+---
+
+### 29.1 Which kernels does a model need?
+
+Before adopting a model, list what its fast path requires, and check that each item exists for your GPU:
+
+| Model type | Attention | Other special kernels |
+|---|---|---|
+| Llama-like dense | GQA, any backend | Fused norms |
+| gpt-oss | GQA with sliding windows | MoE in MXFP4 |
+| DeepSeek-V3 / Kimi-K2 | MLA | MoE FP8 with block scales |
+| DeepSeek-V3.2 / GLM-5 | MLA, sparse, with indexer | The same, top-2,048 selection |
+| DeepSeek-V4 family | Compressed sparse attention, fused with norm and RoPE | Mega MoE, hyper-connections |
+| Qwen3-Next and successors | GQA with 1 to 4 KV heads, plus Gated DeltaNet | MoE FP8, gated outputs |
+| Kimi-K3 | MLA plus Kimi Delta Attention | MoE with 896 experts |
+| Vision-language models | The above plus bidirectional attention in the encoder | Image patches, 3-D RoPE |
+
+Each cell is a potential fallback to a slow generic kernel. The table also shows why model releases are now accompanied by engine releases: without the kernels, the published efficiency of an architecture exists only on paper.
+
+### 29.2 How a kernel reaches you
+
+A typical path takes months: a paper or blog post, a library release, integration in an engine behind an option, testing with quantized caches, graphs, and parallelism, tuning files, and finally the change of the default. In between lie combinations that do not work yet. You can shorten the path by selecting the backend yourself, provided you run your own correctness tests: compare logits and a small evaluation with the default backend, for short and long prompts, with and without a prefix cache hit.
+
+---
+
+## 30. Common Problems
+
+**"No valid attention backend."** The combination of dtype, head size, cache format, and GPU is not supported. The error lists the reasons per backend. Usually one option, often the KV dtype, is responsible.
+
+**Slow after an upgrade.** A different default backend, a fusion that no longer matches, or a cold compile cache. Compare the backend lines in the startup logs of both versions.
+
+**NaN or repeated tokens with quantization.** An attention scale is missing in the checkpoint, or the kernel overflows in FP16. Test with an unquantized KV cache first.
+
+**Out of memory only with one backend.** FlashInfer and split-K kernels need workspace that grows with batch and context.
+
+**Performance varies between identical servers.** Check clocks, temperature, the memory error counters, and whether NVLink runs at full width on all links.
+
+---
+
+## 31. Frequently Asked Questions
+
+**Should I learn CUDA for this field?** To operate engines, no. To judge claims, learn the roofline and read one Triton kernel. To write kernels for current hardware, start with CuTe DSL or DeepGEMM, whose code is comparatively compact.
+
+**What is the difference between a kernel's page size and the cache's block size?** The page is the unit that the kernel reads contiguously. The block is the unit that the cache manager allocates and hashes. The block must be a multiple of the page. Larger blocks do not harm the kernel, but they reduce the granularity of prefix caching.
+
+**Do I need the newest CUDA version?** For the newest GPU, usually yes: compilers and libraries contain hardware-specific code. The official container images carry a matching set, which is the easiest way to avoid mixtures that work slowly or not at all.
+
+**Is there still room for improvement?** In dense prefill attention at 70 to 75% of the peak, little. In MoE with communication, sparse attention, recurrent layers, and small operations, a lot. Improvements by a factor of two within a year are still common there.
+
+**Why are there so many attention backends?** Because several teams compete, and hardware, model, and format each favour different designs. The competition is the reason for the progress of the last years.
+
+**Does the compiler make hand-written kernels obsolete?** For normalization, activation, and fusions, partly. For attention and MoE on the newest hardware, the best kernels are still designed by people, increasingly with automated search for parameters.
+
+**Why is my GPU at 700 W in prefill and 450 W in decoding?** In prefill, the matrix units are busy, and they use most of the energy. In decoding, the GPU waits for memory. Low power during decoding is a sign that bandwidth is the limit, and a cheap check without a profiler. Operators use this to cap the power of decode servers, often with little loss of speed.
+
+**Do larger batches make decode attention more efficient?** Not for GQA. Each request brings its own KV, so reading time grows in proportion. It is the *weights* whose cost is shared by the batch. This is the reason why long contexts limit throughput so strongly.
+
+**Can two kernels run at the same time on one GPU?** Yes, from different streams or processes, if resources allow. Engines use it for copies and for overlapping communication. Two heavy kernels only slow each other down.
+
+**What does an SM do while waiting for memory?** It switches to another warp that is ready. Older kernels kept many warps in flight for this reason. Current ones use few warps and explicit background copies, which needs fewer registers.
+
+**How would I predict whether FP8 attention arithmetic helps my model?** Three questions decide it. First, the phase: in prefill, matrix units are the limit, so there is something to gain, and in GQA decoding there is not. Second, the hardware: on Hopper, a faster matrix unit moves the limit from 2,048 to 1,024 cycles per tile and thus up to a factor of 1.5 to 2, and on Blackwell the exponentials stop you much earlier. Third, the share: if attention accounts for 30% of prefill time, a kernel that is 1.5 times faster saves 10% overall. For most models the answer is that FP8 *storage* of KV is worth a lot, and FP8 *arithmetic* in attention is worth little, except for MLA decoding on Hopper.
+
+**Is it worth writing my own kernel?** Ask how many GPU hours it can save. A fused normalization that brings 5% on 10 GPUs saves half a GPU, a few thousand dollars per year. The same 5% on 5,000 GPUs pays for a team. Most users should instead report the missing fusion with a trace attached. Such reports are welcome in both projects, and the fix then reaches everyone, including you, without any maintenance on your side.
+
+**What should I read first in a kernel's source code?** The loop structure and the shapes of the buffers. How large is a tile? How many buffers does the pipeline have? Who fills them, and who signals? These four answers describe the design. The remaining hundreds of lines are layout conversions, boundary cases, and instruction details. FlashMLA and DeepGEMM are good starting points because they contain few template layers, and the tutorials of Triton explain attention from scratch.
+
+**Do kernels differ in quality of results?** They should not. All serious backends compute exact attention, and differences are caused by rounding. Two exceptions are intentional: quantized caches, and lossy features such as sparse selection with a smaller budget than the model was trained for. Both must be switched on explicitly. If a kernel changes results without such an option, treat it as a bug.
 
 
+---
 
+## 32. Key Takeaways
 
+1. **Ask which resource limits the kernel.** HBM, tensor cores, SMEM, exponentials, launch overhead, or the network. The answer changes with phase, batch, and hardware.
+2. **FlashAttention keeps intermediate results on the chip.** Its four versions removed, in turn, HBM traffic, poor division of labour, waiting, and slow non-matrix units.
+3. **GQA decoding is limited by reading KV. MLA decoding is balanced.** They need different kernels.
+4. **A sparse kernel with lower TFLOPS can be far faster,** because it does less.
+5. **Low precision pays only if data stay compressed until they reach the arithmetic units.**
+6. **MoE kernels suffer from small groups,** and the best ones now overlap computation with communication.
+7. **Fusion and graphs matter most when kernels are short:** small models, small batches, fast GPUs.
+8. **Kernel maturity is part of the hardware.** Test your model, format, and GPU together.
 
+---
 
+## 33. Source Pointers
 
-
-
+- **Papers:** FlashAttention (arXiv 2205.14135), FlashAttention-2 (arXiv 2307.08691), FlashAttention-3 (PyTorch blog and NeurIPS 2024), FlashAttention-4 (arXiv 2603.05451), FlashInfer (arXiv 2501.01005).
+- **Libraries:** `Dao-AILab/flash-attention`, `flashinfer-ai/flashinfer`, `deepseek-ai/FlashMLA`, `deepseek-ai/DeepGEMM`, `NVIDIA/cutlass`, `triton-lang/triton`, `pytorch/helion`, `ROCm/aiter`.
+- **vLLM:** `docs/design/attention_backends.md`, `fusions.md`, `fused_moe_modular_kernel.md`, `moe_kernel_features.md`; `vllm/v1/attention/backends/`, `vllm/kernels/`, `vllm/model_executor/layers/fused_moe/`, `csrc/`.
+- **SGLang:** `sglang/kernels/` (`ops/`, `jit/`, `aot/`), `srt/layers/attention/`, `srt/layers/moe/`; documentation on attention backends and JIT kernels.
+- **Hardware:** NVIDIA "Hopper Architecture In-Depth", AMD ROCm "GPU architecture hardware specifications".
+- **In this database:** File 01 for the roofline, File 02 for attention mathematics, File 05 for communication, File 06 for quantization in vLLM, File 09 for CUDA graphs, File 16 for hardware.

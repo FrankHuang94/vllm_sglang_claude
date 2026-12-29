@@ -340,6 +340,9 @@ Parallel layers are wrapped so that they add `B(Ax)` for each token's adapter. A
 - **A stale compile cache.** It is keyed by version and configuration, so this is rare, but if behavior is inexplicable after local code changes, clear `VLLM_CACHE_ROOT`.
 - **Old flags.** `--rope-scaling` became `--hf-overrides`; `--speculative-model` became `--speculative-config`; `VLLM_ATTENTION_BACKEND` became `--attention-backend`.
 
+**Trusting a download.** Record the checkpoint's revision hash in your deployment files. Repositories change, and a silently updated template or quantization config is hard to trace.
+
+
 ---
 
 ## 17. A Worked Forward Pass

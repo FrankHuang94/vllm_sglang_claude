@@ -963,6 +963,9 @@ Engine work absorbed the first three completely and exposes the disaggregation l
 
 **When is it worth writing a custom scheduler?** Almost never for performance, since the default is within a few percent of what a per-step policy can achieve. It can be worth it for policy, for example strict tenant isolation inside one replica. Even then, try to express the policy through priorities assigned by the gateway first, because that survives upgrades.
 
+**How do I test a scheduler setting without production traffic?** Record arrival times, prompt lengths, output lengths, and prefix hashes for a day, without any content. Replay them against a test server at the original speed and at 1.5 times the speed. Compare the tail latencies and not the averages. Most scheduler settings change nothing at low load, and their value shows only near saturation, so a test at half load will wrongly suggest that all of them are equal.
+
+
 ---
 
 ## 40. Key Takeaways

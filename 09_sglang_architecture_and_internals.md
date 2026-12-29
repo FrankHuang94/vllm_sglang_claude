@@ -1069,6 +1069,9 @@ In performance, the two have been close for years. Which one is ahead depends on
 
 **Why is my token usage high although nobody is using the server?** Sessions, or a leak (§34).
 
+**Why do SGLang's own benchmark numbers differ from mine?** Published figures usually come from a warm server, a synthetic length distribution, a high fixed concurrency, `ignore_eos`, and carefully chosen flags. Your traffic has bursts, mixed lengths, and cold prefixes. A difference by a factor of two is normal and does not indicate an error. First reproduce the published setting on your hardware. If that succeeds, change one condition at a time towards your own workload, and you will see which one costs how much. This gives you a list of possible improvements in order of importance, and it is more useful than any single number. File 11 describes the method in detail.
+
+
 ---
 
 ## 39. Finding Your Way in the Code

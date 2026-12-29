@@ -989,6 +989,9 @@ Prefill work fell from 59% of all prompt tokens to 9%, a factor of more than six
 
 **Which is better for agents, SGLang or vLLM?** Both cache well. SGLang has more policies for sessions and tail latency and an integrated storage hierarchy. vLLM has a wider choice of connectors and a simpler core. Test with recorded agent traffic, *including the pauses between turns*, because those decide which content survives.
 
+**Does a cache hit change the answer?** Mathematically no, since the KV of the prefix is the same. In practice, tiny rounding differences are possible, because the remaining tokens are computed in a batch of a different shape (File 10 §24). If answers differ in *meaning* between hit and miss, something is wrong: a missing salt or adapter key, a stale cache after a weight update, or damaged data in external storage. Disable the levels one after the other to find the culprit.
+
+
 ---
 
 ## 41. Results and History
