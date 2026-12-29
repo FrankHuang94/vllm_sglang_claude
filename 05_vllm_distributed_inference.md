@@ -997,7 +997,7 @@ SGLang was first with a public reproduction of DeepSeek-scale EP, and its recipe
 5. **EP with data-parallel attention is the standard layout for large MoE models**, and the interconnect decides how wide it can be.
 6. **Rack-scale NVLink changed the economics** by letting wide EP run without InfiniBand in the critical path.
 7. **Group size is a reliability decision** as well as a performance decision.
-8. **There is no universally best layout.** Load, context length, and latency targets change the answer, and switching costs only a restart.
+8. **There is no universally best layout.** Load, context length, and latency targets change the answer, and switching costs only a restart. Estimate with the formulas in this file, then measure two or three candidates with your own traffic.
 
 ---
 
