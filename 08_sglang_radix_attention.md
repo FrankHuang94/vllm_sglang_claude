@@ -949,7 +949,7 @@ Prefill work fell from 59% of all prompt tokens to 9%, a factor of more than six
 | Option | Default | Notes |
 |---|---|---|
 | `--page-size` | Chosen for the backend | Larger for some kernels and for storage |
-| `--schedule-policy` | `fcfs` | §11.3 |
+| `--schedule-policy` | `fcfs` | §11.4 |
 | `--schedule-conservativeness` | 1.0 | Higher means fewer retractions |
 | `--radix-eviction-policy` | `lru` | §13; parameters through `--radix-eviction-policy-config` |
 | `--disable-radix-cache` | off | |
