@@ -1,201 +1,362 @@
 # Multimodal Inference, Vision-Language Models, and Embedding Serving
 
-> **Standard reference file.** Beyond text generation, inference engines serve vision-language models (VLMs), embedding models, and rerankers. This file covers VLM architecture patterns, image caching, the vLLM and SGLang multimodal implementations, embedding/reranking serving, and audio/video modalities. Prerequisites: File 06 §9 (vLLM VLM support), File 08 §15 (RadixAttention image caching), File 03 §6 (prefix caching).
+> **Audience & scope:** How vLLM and SGLang handle inputs that are not text (images, video, audio), what these cost, which caches matter, when to separate the encoder, and how to serve models that produce no text at all: embeddings, rerankers, classifiers, and reward models.
+>
+> **Checked against:** vLLM 0.36.0 (`docs/features/multimodal_inputs.md`, `docs/design/mm_processing.md`, `docs/features/disagg_encoder.md`, `docs/models/pooling_models/`), SGLang 1.0.1 (documentation on VLM tuning, encoder disaggregation, embeddings). Last revised 2026-12-29.
 
 ---
 
-## 1. VLM Architecture Patterns
+## 1. How a Model Sees
 
-Vision-language models combine a visual encoder with an LLM. Three integration patterns dominate:
+A typical vision-language model (VLM) has three parts:
 
-### 1.1 Visual-tokens-in-sequence (LLaVA-style)
+```
+image → preprocessing → vision encoder (ViT) → projector ─┐
+                                                          ├→ language model → text
+text  → tokenizer → embedding ────────────────────────────┘
+```
 
-The most common pattern: a **visual encoder** (ViT, CLIP, or SigLIP) processes the image into a grid of features, a **projector** (an MLP or small network) maps those features into the LLM's embedding space, and the resulting "image tokens" are **inserted into the LLM's input sequence** at `<image>` placeholder positions. The LLM then processes the combined image+text token sequence normally (attention over both). LLaVA-1.5 uses ViT-L/14 producing a 14×14 = 256-token grid per image (after the projector). The image becomes ~256 tokens in the sequence — a fixed cost per image regardless of the question. Models: LLaVA-1.5/NeXT, Qwen-VL, InternVL.
+1. **Preprocessing** decodes the file, resizes it, normalizes colors, and cuts it into patches, for example of 16 × 16 pixels.
+2. The **encoder**, a Transformer without causal mask, turns patches into vectors.
+3. The **projector** merges neighbouring patches, often 2 × 2 into one, and maps them to the hidden size of the language model.
+4. The results replace the embeddings of *placeholder tokens* in the prompt. From here on, the language model treats an image like any other passage of its context.
 
-### 1.2 Cross-attention (Idefics/Flamingo-style)
+This "early insertion" design dominates (Qwen-VL, InternVL, Gemma, Kimi, DeepSeek-V4.1, Llama 4). A few models instead read image features through *cross attention* in some layers. **Encoder-free** models feed patches almost directly into the language model, which removes the separate network and makes the language model work harder.
 
-Instead of inserting image tokens into the sequence, the image features are attended to via *cross-attention* layers interleaved in the LLM — the text tokens attend to the image features without the images occupying sequence positions. This keeps the text sequence shorter but adds cross-attention layers (and a separate, fixed image-feature KV, File 02 §31). Models: Idefics, Flamingo-style.
-
-### 1.3 Integrated encoder (Pixtral-style)
-
-The visual encoder is more tightly integrated into the LLM's architecture (e.g. the ViT shares layers or is processed within the LLM's forward pass). Models: Pixtral and some newer designs.
-
-For inference, the visual-tokens-in-sequence pattern (§1.1) is the most common and the simplest for the engine: the image becomes tokens, and the LLM processes them like text (with the visual encoder as a preprocessing stage). The image-token count (256 for LLaVA, more for high-resolution models that tile the image into multiple crops) determines the image's contribution to the sequence length and KV cache.
-
----
-
-## 2. Image Caching
-
-A key efficiency: the image's KV (the LLM's KV for the image tokens) is **fixed for a given image regardless of the question** asked about it. So in multi-turn visual QA — "describe this image," then "what's in the background?", then "count the people" — all referencing the same image, the image's KV can be computed once and reused across all questions (File 06 §9, File 08 §15).
-
-- **Mechanism:** hash the image (bytes or features) and treat the image tokens as a cacheable prefix. vLLM's prefix caching (File 03 §6) and SGLang's RadixAttention (File 08 §15) cache the image-token KV, so the same image with different questions hits the cache and computes only the question tokens.
-- **Savings:** for a 256-token image (LLaVA) or thousands of tokens (high-res tiled models) queried many times, caching the image KV saves recomputing it each time — large for multi-turn visual QA, document understanding (many questions per document image), and iterative image editing.
-- **SGLang fit:** RadixAttention's token-granular tree (File 08 §8) naturally caches image prefixes; the image must be part of the cache key (different images don't share, File 08 §22). SGLang's `sgl.image()` (File 08 §12) integrates images into the prefix-caching flow.
-
-Image caching is the multimodal analog of text prefix caching — the same mechanism (cache the shared prefix KV) applied to the shared image, with large savings for repeated-image workloads.
+**For the engine, the insight is simple: an image is a long, expensive piece of prompt** whose tokens require computation *before* prefill. It follows the rules of prefill (File 04) and of prefix caching (File 08).
 
 ---
 
-## 3. vLLM Multimodal Implementation
+## 2. What an Image Costs
 
-vLLM's multimodal support (File 06 §9):
+### 2.1 Tokens
 
-- **`MultiModalInputs`** carries the image data — pixel values, pre-computed embeddings, or features — alongside the text token IDs. The API accepts images (URLs, base64) in the request.
-- **`IMAGE_TOKEN_ID`** marks the placeholder positions in the token sequence where image features are injected. The visual encoder produces features that replace the placeholder embeddings before the LLM forward pass.
-- **`MultiModalPlugin`** per modality handles preprocessing (image loading, resizing, normalization) and feature extraction. The visual encoder runs on GPU (or CPU, per configuration).
-- **Pipeline:** image preprocessing → visual encoder → projector → inject features at placeholder positions → LLM forward pass (over the combined image+text sequence). The image-feature extraction is a stage before the LLM's text processing.
-- **Supported models:** LLaVA-1.5/NeXT, InternVL-2, Qwen-VL-2, Pixtral, LLaMA-3.2-Vision, and others — each with its image-token count and injection style handled by the model module.
+For a model with 16-pixel patches and a 2 × 2 merge, one token covers 32 × 32 pixels:
 
-The engine treats the image tokens as part of the sequence (after encoding), so the scheduler, KV cache, and attention work as for text (the image tokens occupy sequence positions and KV slots). The added stages are the image preprocessing and the visual encoder (a separate model run before the LLM).
+| Input | Patches | Tokens |
+|---|---|---|
+| 448 × 448 | 784 | 196 |
+| 1024 × 1024 | 4,096 | 1,024 |
+| 1920 × 1080 screenshot | 8,160 | 2,040 |
+| Scanned A4 page at 200 dpi (1654 × 2339) | about 15,000 | about 3,800 |
+| 1 minute of video, 1 frame per second, 640 × 480, frames merged in pairs | 36,000 | 9,000 |
 
----
+Tokens grow with the *area*. Halving the edge length saves three quarters. Other models use fixed tiles, for example 256 tokens per tile of 448 × 448 plus an overview image.
 
-## 4. SGLang Multimodal Implementation
+**Resolution is the strongest lever.** Limit it on the server, so that a client cannot send a photo of 50 megapixels:
 
-SGLang's multimodal support (File 08 §15, File 09 §39):
+```bash
+vllm serve Qwen/Qwen3-VL-8B-Instruct \
+  --mm-processor-kwargs '{"max_pixels": 1310720}' \
+  --limit-mm-per-prompt '{"image": 4, "video": 0}'
+```
 
-- **`sgl.image()`** primitive in the frontend DSL (File 08 §12) includes an image in a program, integrating it into the prompt structure the runtime sees.
-- **Image preprocessing in the TokenizerManager** (File 09 §39): image loading/resizing/normalization runs in the TokenizerManager process, overlapped with GPU execution like text tokenization. Feature extraction is batched with text processing.
-- **RadixAttention image caching** (File 08 §15, §2 above): the image's KV is cached and reused across questions on the same image — the natural fit of RadixAttention for repeated-image workloads.
-- **CUDA stream overlap** (File 09 §12): the visual encoding overlaps with the previous step's decode on a separate stream, hiding the encoder cost.
+Whether quality suffers depends on the task. Recognizing a scene works with 300 tokens. Reading small print needs thousands.
 
-SGLang's architecture (process separation, RadixAttention, stream overlap) applies to multimodal as to text — the visual encoder is an added GPU stage, the image preprocessing is in the TokenizerManager, and the image prefix caching comes "for free" from RadixAttention (File 08 §15). This makes SGLang strong for image-grounded multi-turn workloads (visual search, document QA) where the image caching is valuable.
+### 2.2 Time
 
----
+For one Full-HD screenshot, a vision encoder of 600 million parameters, and an 8B language model on one H100:
 
-## 5. Embedding Model Serving
+| Stage | Where | Time |
+|---|---|---|
+| Download | Network | 20–200 ms |
+| Decode JPEG, resize, cut into patches | CPU (or GPU) | 10–40 ms |
+| Transfer to the GPU process | Shared memory | 1–5 ms |
+| Encoder: 8,160 patches | GPU | about 30 ms |
+| Prefill: 2,040 tokens | GPU | about 30 ms |
 
-Embedding models (E5, BGE, nomic-embed, etc.) produce a fixed-size vector representation of text — used for retrieval, RAG, semantic search, clustering. Serving them differs fundamentally from generation:
+With a small language model, the encoder costs as much as the prefill, and preparation on the CPU often more than either. With a 200B model, the encoder disappears next to the prefill. *Measure the stages separately* before you optimize. Many "slow GPU" problems of VLM services are slow downloads or an overloaded CPU.
 
-- **`--task embed`** (vLLM): run the model as an encoder. The output is a pooled hidden state — mean pooling over the tokens, or the `[CLS]`/last-token hidden state — projected to a fixed-size embedding vector.
-- **No autoregression, no KV cache growth:** embedding is a *single forward pass* per input (process all tokens, pool, output the vector) — no token-by-token generation, no growing KV cache, no decode loop. This is a completely different workload from generation.
-- **Compute-bound, batch-maximized:** since it's a single forward pass (like prefill), embedding is *compute-bound* (File 01 §3) — throughput is maximized by large batches that saturate the tensor cores (no decode, so no memory-bound regime). Fill the GPU with a large batch of inputs to maximize FLOP utilization.
-- **API:** `/v1/embeddings` (OpenAI-compatible). Input a list of texts, get back a list of vectors.
-- **Model sizes:** embedding models range from 335M (small BERT-style) to 7B (LLM-based embedders). Per-request cost is `O(seq_len × model_params)` for the single forward pass — vs `O(output_len × model_params)` for generation. Embedding is cheaper per request (no autoregression) but you typically embed many texts (a whole corpus for indexing).
+### 2.3 Memory
 
-Embedding serving reuses the engine's model-loading, batching, and forward-pass infrastructure but bypasses the generation loop (no sampler, no KV cache, no streaming). It's a compute-bound, batch-throughput workload — the opposite of memory-bound decode — so it tunes differently: maximize batch to saturate compute, no KV-cache concerns. Serving embeddings and generation from the same stack consolidates infrastructure (one engine, multiple tasks).
-
----
-
-## 6. Reranking and Classification
-
-**Rerankers** (cross-encoders) score the relevance of a (query, document) pair — used in RAG to rerank retrieved candidates for better relevance than the initial embedding-based retrieval:
-
-- The query and document are concatenated as input; the model outputs a scalar relevance score (a classification head).
-- **Single forward pass per pair** (like embedding) — compute-bound, no generation. Latency scales with the number of candidate documents per query (you score each candidate).
-- vLLM supports classification/scoring tasks; the pattern mirrors Cohere's rerank API.
-- **Scale:** RAG reranking scores all candidate documents per query (e.g. rerank the top 100 retrieved) — so the throughput is `queries × candidates_per_query` forward passes. Batch them to saturate compute.
-
-Classification more broadly (sentiment, topic, etc.) uses the same pattern — a forward pass producing a class score, compute-bound, batch-maximized. Like embedding (§5), reranking/classification bypass the generation loop and are compute-bound single-forward-pass workloads, tuned for batch throughput. The RAG pipeline often uses all three: embedding (retrieve candidates), reranking (score candidates), and generation (answer using the top candidates) — all servable from the same engine, each with its own characteristics (embedding/rerank compute-bound batch; generation memory-bound decode).
+One preprocessed Full-HD image has about 24 MB (8,160 patches with 1,536 values in BF16). At 100 images per second, 2.4 GB/s pass from process to process. This is why both engines transfer tensors through shared memory, and why containers need a large `/dev/shm`. Its KV in the language model is that of 2,040 text tokens.
 
 ---
 
-## 7. Audio and Video Modalities
+## 3. In vLLM
 
-Beyond images, audio and video are emerging modalities:
+**Requests** use the OpenAI format with `image_url`, `video_url`, or `input_audio` parts, containing a URL or base64 data. Offline, one passes `multi_modal_data` with images or arrays.
 
-- **Audio (Whisper-style):** an audio encoder processes the waveform/spectrogram into features, fed to an LLM decoder (cross-attention or in-sequence). Whisper is encoder-decoder (cross-attention, File 02 §31). Audio LLMs (speech-to-text, audio understanding) follow the VLM pattern with an audio encoder replacing the visual one. SGLang and vLLM are adding audio support (audio encoder plugins).
-- **Video:** video as a sequence of frames, each encoded (like images) with temporal attention across frames. Video greatly increases the token count (many frames × tokens-per-frame), stressing the sequence length and KV cache (a long-context problem, File 13). Frame sampling (process a subset of frames) and temporal pooling reduce this.
-- **Status:** audio and video support is less mature than text/image in vLLM/SGLang (roadmap items), but follows the same architecture (modality encoder → features → LLM) and the same caching opportunity (the audio/video features are fixed for a given input, cacheable like images, §2).
+```json
+{"model": "my-vlm", "messages": [{"role": "user", "content": [
+   {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,…"}},
+   {"type": "text", "text": "Which error does the screenshot show?"}]}]}
+```
 
-The general multimodal pattern — a modality-specific encoder producing features injected into the LLM, with the features cacheable as a prefix — generalizes across image, audio, and video. The engine's role is to run the encoder (an added GPU stage), inject the features, and process the combined sequence, with the modality features cached for repeated queries. As multimodal models proliferate (File 20 §future), this pattern (encoder + LLM + feature caching) is the common framework, with each modality adding its encoder and preprocessing.
+**The path of an image:**
 
----
+1. The API server loads it and runs the model's processor. Its output is cached (`--mm-processor-cache-gb`, 4 GiB by default) under a hash of the content.
+2. The tensors go to the engine core. Normalization can run on the GPU, so that only bytes are transferred.
+3. The scheduler knows the positions of the placeholder tokens. Before a chunk that contains image tokens is prefilled, the encoder must have run. An **encoder budget** limits how much is encoded per step, and an **encoder cache** keeps outputs until all requests that need them have used them.
+4. The model runner executes the encoder for all scheduled images in a batch, inserts the vectors, and runs the language model.
 
-## 8. Synthesis
+**Encoder parallelism.** The encoder is small, and distributing it by tensor parallelism costs more communication than it saves. With `--mm-encoder-tp-mode data`, each GPU of the TP group processes different images. The documentation reports about 10% better throughput and TTFT at TP=8, and up to 40% more for encoders with 3-D convolutions.
 
-Multimodal and non-generation inference broaden what serving engines do beyond text generation:
+**CUDA graphs** can also be recorded for many encoders. They use a list of sizes, since images vary.
 
-- **VLMs** (§§1–4): a visual encoder produces image tokens injected into the LLM sequence (LLaVA-style) or attended via cross-attention (Idefics-style). The image's KV is cacheable (§2), a major saving for repeated-image multi-turn workloads — RadixAttention (SGLang) and prefix caching (vLLM) provide it.
-- **Embeddings** (§5): single-forward-pass, compute-bound, batch-maximized — no KV cache, no decode. The opposite of memory-bound generation; tune for batch throughput.
-- **Reranking/classification** (§6): single-forward-pass scoring, compute-bound — used in RAG pipelines alongside embedding and generation.
-- **Audio/video** (§7): modality encoders following the VLM pattern, with the long-context challenge for video (many frames).
+**Chunked prefill** may cut through an image. By default, vLLM allows this. For models with bidirectional attention *within* an image, such as Gemma, an image must be processed in one piece, and the budget must be large enough for it.
 
-The unifying observations: (1) **non-generation tasks (embedding, reranking) are compute-bound single-forward-passes**, tuned for batch throughput, completely unlike memory-bound decode — the same engine serves both but they have opposite bottlenecks; (2) **multimodal features are cacheable prefixes** — the image/audio/video features are fixed for a given input, so caching them (RadixAttention/prefix caching) saves recomputation for repeated queries, the multimodal extension of prefix caching; (3) **modality encoders are added GPU stages** before the LLM, with preprocessing in the tokenizer/manager process (overlapped). The serving engine generalizes from a text-generation system to a multi-task, multi-modality platform, reusing the core infrastructure (model loading, batching, KV cache, prefix caching) while adding modality encoders and bypassing the generation loop for encoder tasks. This breadth — generation, multimodal, embedding, reranking from one stack — is increasingly expected, consolidating an organization's model-serving onto a single engine (File 19 §multi-model).
-
----
-
-## 9. Image-Token Cost and High-Resolution Tiling
-
-The number of image tokens drives the VLM's sequence length and KV cost, and it varies widely by model and resolution.
-
-- **Fixed-grid (LLaVA-1.5):** a ViT-L/14 on a 336×336 image produces a 24×24 grid → 576 patches, often pooled/projected to ~256 tokens per image. So an image adds ~256 tokens to the sequence — modest.
-- **High-resolution tiling (LLaVA-NeXT, InternVL, Qwen-VL):** to handle high-resolution images and detail, the image is split into multiple **tiles** (crops), each encoded separately, plus a global thumbnail. A 4-tile + thumbnail scheme produces ~5× the tokens (e.g. ~1,280–2,880 tokens for a high-res image). Document-understanding models processing dense pages can produce thousands of image tokens per image.
-- **The KV consequence:** at ~2,500 image tokens, an image contributes `2500 × KV/token` to the KV cache — for LLaMA-3-class KV (~320 KB/token BF16), that's ~800 MB of KV *per image*. For multi-image inputs (a document with many pages, a video's frames), this multiplies — pushing VLM serving toward the long-context regime (File 13). The image-token count is thus a first-order cost driver: a fixed-grid model (256 tokens/image) is cheap; a high-res tiled model (thousands of tokens/image) is expensive (long-context-like KV).
-
-This is why image caching (§2) matters so much for high-res/document VLMs: the thousands of image tokens, computed once and cached, are reused across all questions on that image — a large saving. And it's why VLM serving capacity planning must account for the image-token contribution to sequence length and KV (a VLM request is "longer" than its text suggests, by the image-token count). The high-res tiling trade-off — more tokens (cost) for more visual detail (quality) — is a model-design choice the inference engineer must account for in capacity planning.
+**Text only.** A multimodal model can be served without its encoder with `--language-model-only`, which saves memory.
 
 ---
 
-## 10. VLM Scheduling Challenges
+## 4. In SGLang
 
-VLMs complicate the scheduler (File 04) in specific ways:
+The preparation takes place in the main process, and the encoder runs in the scheduler process on the GPU. Special features:
 
-- **The visual encoder is an extra stage:** before the LLM forward pass, the image must be encoded (the ViT/CLIP run). This adds latency to the first step (TTFT includes image encoding) and uses GPU compute that competes with the LLM batch. The encoder can run on a separate stream (overlapped, File 09 §12) or as a preprocessing batch.
-- **Variable image-token counts:** different requests have different numbers of images and resolutions → different image-token counts → variable prefill sizes. The scheduler's token budget (File 04 §6) must account for the image tokens (a VLM prefill is text + image tokens).
-- **Image encoding batching:** encoding multiple images (across requests) can be batched for efficiency (the ViT is a compute-bound GEMM, batch-friendly) — separate from the LLM batching. The engine may batch image encoding independently from text generation.
-- **Image prefix caching interaction:** a cache-hit on the image (§2) skips the encoding *and* the image-token prefill — but a cache-miss pays both. So the scheduler's cost estimate for a VLM request depends on whether its image is cached.
+- `--mm-enable-dp-encoder` distributes images over the TP ranks, as above.
+- `--mm-feature-transport` selects the path to the GPU process: `cpu` through shared memory, `cuda_ipc` for direct sharing on the GPU (faster, but needs memory on GPU 0), or `cuda_vmm` on NVLink racks.
+- `--mm-attention-backend` selects the encoder's attention kernel. With `auto`, candidates are benchmarked at startup.
 
-These make VLM scheduling more complex than text — the encoder stage, variable image-token counts, and image caching all add dimensions. The engines handle this by treating image encoding as a preprocessing stage (overlapped where possible) and the image tokens as part of the sequence (scheduled like text once encoded). For high-throughput VLM serving, batching the image encoding and caching image KV are the key levers (the encoder can become a bottleneck if many distinct images are processed without caching).
+The documentation describes **three caches** in sequence, and the scheme is helpful for any engine:
 
----
-
-## 11. The Visual Encoder as a Potential Bottleneck
-
-For VLM workloads with many *distinct* images (no cache reuse), the visual encoder can become a bottleneck:
-
-- The encoder (ViT/CLIP) is a compute-bound model run per image — for high-res tiled inputs (multiple crops), it's run per tile. A document-QA workload processing many unique pages runs the encoder heavily.
-- If the encoder runs on the same GPU as the LLM, it competes for compute; if many images arrive, the encoder work can dominate, starving the LLM.
-- **Mitigations:** batch image encoding (compute-bound, batch-friendly), cache image features/KV (§2) for repeated images, run the encoder on a separate GPU/stream, or use a smaller/faster encoder. For repeated-image workloads (same image, many questions), caching makes the encoder cost negligible (run once); for unique-image workloads (each image seen once), the encoder is a real cost that batching and a fast encoder address.
-
-This is a VLM-specific capacity consideration: the encoder is an added compute stage whose cost depends on the image distinctness (cached vs unique) and resolution (tiling). VLM capacity planning must account for both the LLM (text + image-token processing) and the encoder (image processing) — a two-model pipeline. For text-only LLMs this doesn't arise; for VLMs it's a distinct planning dimension, and image caching (when applicable) is the key lever to keep the encoder from becoming the bottleneck.
+| Cache | Key | A hit saves |
+|---|---|---|
+| Preprocessing (host memory) | Hash of the raw file | Decoding, resizing |
+| Prefix KV (radix tree) | Hash of the image in place of its tokens | Encoder *and* prefill |
+| Encoder output (GPU) | Hash of the image | Encoder only |
 
 ---
 
-## 12. Embedding Throughput, Worked
+## 5. Caching Images
 
-Quantify embedding serving's compute-bound throughput (§5). An embedding model (say 7B, single forward pass per input):
+### 5.1 In the prefix
 
-- Each input of ~256 tokens: FLOPs ≈ `2 · 7e9 · 256 ≈ 3.6e12 = 3.6 TFLOP` (forward pass, `2·P·tokens`).
-- On an H100 (989 TFLOP/s BF16, ~80% util): ~`3.6e12 / 790e12 ≈ 4.5 µs`... but that's per input; the point is to *batch*. At batch 256 (256 inputs × 256 tokens = 65,536 tokens): FLOPs ≈ `2·7e9·65536 ≈ 9.2e14 = 920 TFLOP` → ~1.16 s, producing 256 embeddings → ~4.5 ms/embedding amortized, or ~220 embeddings/sec... the key is throughput scales with batch (compute-bound, File 01 §3).
+The placeholder tokens of all images look alike. Therefore both engines mix a *hash of the content* into the cache key (File 03 §8.3, File 08 §10). Two requests with the same image at the same position share its KV. A different image with an equal number of tokens does not collide.
 
-The embedding workload is **compute-bound and batch-maximized** — unlike generation's memory-bound decode, embedding wants the largest batch that fits to saturate the tensor cores (no KV-cache concern since there's no autoregression, just a single forward pass). Throughput is `tokens/sec` at the compute roofline. So embedding tuning is simple relative to generation: maximize batch (limited by activation memory, not KV), use the compute roofline as the target, and there's no decode/TPOT to worry about. For indexing a large corpus (embed millions of documents), this batch-throughput is the metric, and the engine's batching infrastructure (reused from generation) delivers it. The contrast with generation is instructive: embedding is pure compute-bound batch throughput (like prefill), while generation is memory-bound decode — the same engine, opposite bottlenecks, tuned differently (§5).
+**Order matters** as with documents. `[image][question A]` and `[image][question B]` share the image, and `[question A][image]` shares nothing. Put images *before* the question if the model permits it.
+
+### 5.2 When the prefix changes
+
+Agents that operate a computer send a new screenshot at every step, and to limit the context, they drop the oldest one. From that position on, the entire prefix has changed, and *all* remaining images must be prefilled again. The encoder cache helps here: the images need not be encoded a second time. Its size is the critical parameter.
+
+*Working set:* `sessions · images per session · size per image`. For 32 sessions with 18 screenshots and 2,040 vectors of 4,096 dimensions in BF16 (17 MB) each: 9.6 GB. A cache of 1 GB would not achieve one tenth of the hits but almost *none*, because LRU evicts each image just before it is needed again (File 08 §16.3 calls this the residency cliff).
+
+*A better strategy:* drop old screenshots in groups. After every tenth step, remove ten at once. Nine steps out of ten then profit from the prefix cache.
+
+### 5.3 A worked comparison
+
+A product image of 2,040 tokens, ten questions about it, an 8B model:
+
+| | Encoder | Prefill | Total for ten questions |
+|---|---|---|---|
+| No cache | 10 · 30 ms | 10 · 30 ms | 600 ms |
+| Encoder cache only | 30 ms | 10 · 30 ms | 330 ms |
+| Prefix cache | 30 ms | 30 ms + 9 · 2 ms | 78 ms |
+
+### 5.4 A computer-use agent, step by step
+
+An agent sends a Full-HD screenshot per step, with 200 tokens of action text. A window of 20 images is kept. The model has 32B parameters on two H100, with a prefill speed of about 37,000 tokens per second.
+
+| Strategy at step 40 | Encoder | Prefill | Sum |
+|---|---|---|---|
+| Nothing cached | 20 images, 600 ms | 44,800 tokens, 1.2 s | 1.8 s |
+| Oldest image dropped at every step, encoder cache | 1 image, 30 ms | about 42,000 tokens, 1.1 s | 1.2 s |
+| Ten images dropped at every tenth step, prefix cache | 1 image, 30 ms | 2,240 tokens, 60 ms | **0.09 s** (nine steps of ten) |
+| Images at 1280 × 720 in addition | 13 ms | 1,100 tokens, 30 ms | **0.04 s** |
+
+From 1.8 to under 0.1 seconds, by a change in the *client's* history management. The occasional step in which ten images are dropped costs about 0.6 seconds. The rule behind it applies to every agent: append, and cut rarely.
 
 ---
 
-## 13. Multimodal Prefix Caching, Worked
+## 6. Scheduling Problems and Encoder Disaggregation
 
-Quantify image caching (§2) for a document-QA workload: a 2,000-image-token document (high-res tiled, §9), queried by 20 questions.
+In a shared server, the encoder competes with decoding. A request with 20 images needs 600 ms of encoder time. If this happens in one step, all streams stop for as long. Encoder budgets spread the work over several steps, and yet each step is prolonged.
 
-- **Without caching:** each query encodes the image (ViT runs) + prefills 2,000 image tokens + the question. 20 queries → 20× image encoding + 20× 2,000-token image prefill = 40,000 image-token prefills + 20 encoder runs.
-- **With caching (RadixAttention/prefix cache):** the image is encoded once, its 2,000-token KV cached; each subsequent query reuses the cached image KV, prefilling only its question. 20 queries → 1 encoder run + 2,000 image-token prefill (once) + 20× question prefill.
+**Encoder disaggregation** (EPD: encode, prefill, decode) moves the encoder to its own servers:
 
-The saving: ~20× reduction in image-token prefill *and* image encoding for this repeated-image workload. For document understanding (many questions per document), visual search (compare against a fixed image), or iterative editing (repeated reference to the same image), this is a major lever — the multimodal analog of text prefix caching's system-prompt reuse (File 03 §31). The catch is the same as text: the image must be the cache key (different images don't share), and the cache must retain the image KV between queries (KV pool sized for the image working set). For VLM workloads with image reuse, enabling image caching is as impactful as enabling text prefix caching for shared-prompt text workloads — and SGLang's RadixAttention provides it naturally (File 08 §15).
+```
+request → encoder servers → embeddings → prefill/decode servers → text
+             (cheap GPUs, scaled by images)       (scaled by tokens)
+```
+
+Advantages:
+
+- Text streams are no longer disturbed by images.
+- Encoders scale independently. A burst of images needs more encoder GPUs and not more copies of a 700 GB model.
+- Images of one request can be encoded in parallel by several servers.
+- Encoder outputs can be kept in a shared store, which every encoder consults first.
+
+The data to transfer are small: 2,040 vectors of 4,096 dimensions are 17 MB, 1.4 ms at 100 Gb/s.
+
+vLLM supports it with encoder cache connectors (`--ec-transfer-config`), among them one for Mooncake. In SGLang, one starts `--encoder-only` servers and a `--language-only` server with `--encoder-urls`. Both can be combined with prefill-decode disaggregation.
+
+**When does it pay?** For large language models with many images per request, and for strict limits on inter-token latency. For a single 8B server with occasional images, it adds only complexity.
+
+*Sizing.* 50 images per second at 30 ms each need 1.5 GPUs of encoder time. Plan for three at 50% utilization, because images arrive in bursts, and encoding is part of TTFT.
 
 ---
 
-## 14. Multimodal Deployment Considerations
+## 7. Video and Audio
 
-Deploying VLMs and multimodal models adds operational dimensions:
+**Video** is a sequence of images with a time axis. Three numbers determine the cost: frames per second, resolution per frame, and temporal merging. Ten minutes at one frame per second and 150 tokens per frame are 90,000 tokens, a long-context problem (File 13). Decoding the file is demanding work for the CPU, and both engines can use hardware decoders. Sampling frames in the client saves bandwidth and lets you choose the relevant ones.
 
-- **Two models to load:** the visual encoder and the LLM (and the projector) — more weight memory and longer load time (File 07 §19). The encoder is usually small (a ViT is hundreds of MB to a few GB) relative to the LLM.
-- **Quantization:** the LLM can be quantized (FP8/W4A16, File 06) as usual; the visual encoder is smaller and often kept in higher precision (its cost is the per-image encoding, less memory-critical). FP8 KV (File 13) helps the (potentially large, §9) image-token KV.
-- **Image input handling:** the API accepts images (URLs to fetch, base64 inline) — fetching URLs adds latency and a failure mode (broken URLs); base64 inflates request size. The gateway/API layer handles image input validation and fetching (File 07).
-- **Capacity:** account for the image-token contribution to KV (a VLM request is "longer," §9) and the encoder compute (a second model stage, §11). VLM capacity is lower than text-only for the same hardware (images add tokens and encoder work).
-- **Multimodal + long context:** document and video models combine multimodal (image tokens) with long context (many tokens) — the union of File 13 and this file's challenges. A multi-page document VLM is both a VLM (encoder, image tokens) and a long-context workload (thousands of image tokens) — apply both toolkits (image caching + FP8 KV + chunked prefill).
+**Audio** appears in three roles:
 
-VLM deployment is text-LLM deployment plus the encoder stage and the image-token cost — the core infrastructure (engine, KV cache, batching) is shared, with multimodal-specific additions (encoder, image preprocessing, image caching). The same engine serves text and multimodal, consolidating infrastructure, with VLM-specific tuning (image caching, encoder batching, image-token-aware capacity).
+- *Speech to text:* Whisper-type models with an encoder and a decoder with cross attention. vLLM offers `/v1/audio/transcriptions`. Long recordings are cut into pieces of 30 seconds, which can be processed in parallel.
+- *Understanding:* audio tokens in the prompt, as with images. One second typically yields 7 to 25 tokens.
+- *Realtime conversation:* continuous input, with a latency goal of a few hundred milliseconds. vLLM has an interface for streaming input.
+
+**A worked video budget.** A service summarizes meetings of 60 minutes. At one frame per second with 300 tokens each and merging in pairs, one meeting has 540,000 tokens, which is far too many. What can be done? Slides change rarely, so one frame every 10 seconds suffices: 54,000 tokens. At half the edge length, 13,500 remain. The audio, transcribed first, adds about 12,000 text tokens and carries most of the content. The request now has 26,000 tokens instead of 540,000 and costs about 5% as much. *Selecting the input is part of the engineering, and usually its most effective part.*
+
+**Generation of images, video, and speech** requires other engines. *vLLM-Omni* extends vLLM by such models, and SGLang contains a separate diffusion engine (`sglang serve` with a diffusion model). They share the serving infrastructure but not the scheduler: a diffusion model performs a fixed number of steps on a fixed amount of data, so there is no KV cache and no unknown output length.
 
 ---
 
-## 15. FAQ and Synthesis
+## 8. Security
 
-**Q: My VLM serving is slow / low throughput.** Check the image-token count (high-res tiling can be thousands of tokens/image, §9) inflating sequence length and KV; check the encoder isn't a bottleneck (many unique images, §11) — batch encoding and cache image KV; check image caching is enabled for repeated images (§2, §13).
+Media inputs open new doors:
 
-**Q: Can I cache images across requests?** Yes (§2, §13) — vLLM prefix caching / SGLang RadixAttention cache the image-token KV, reused for the same image with different questions. The image is the cache key (different images don't share). Major saving for repeated-image workloads.
+- **URLs.** The server fetches what the client names. Without restrictions, a client can reach internal addresses. Allow only known hosts (`--allowed-media-domains` in vLLM), or accept only uploaded data.
+- **Decompression bombs.** A small file can expand to gigapixels. Limit the size *before* decoding.
+- **Local paths** should stay disabled (`--allowed-local-media-path`).
+- **Precomputed embeddings** as input (`--enable-mm-embeds`) bypass all checks. Accept them only from trusted systems.
+- **Text in images** may contain instructions for the model. Treat it like any other untrusted input.
 
-**Q: How do I serve embeddings and generation together?** The same engine serves both (`--task embed` for embedding); they have opposite bottlenecks (embedding compute-bound batch §5, §12; generation memory-bound decode), so consider separate deployments tuned for each, or one engine handling both with awareness of the different profiles (File 19 §multi-model).
+---
 
-**Q: Why is embedding tuned differently from generation?** Embedding is a single forward pass (no autoregression, no KV growth) — compute-bound, batch-maximized (§5, §12). Generation is memory-bound decode. Embedding wants the largest batch to saturate compute; generation balances batch against TPOT. Opposite regimes.
+## 9. Embedding Models
 
-The synthesis: serving engines have evolved from text-generation systems into **multi-task, multi-modality platforms**. The core infrastructure (model loading, batching, KV cache, prefix caching, the attention kernels) is shared, while each task/modality adds specifics: VLMs add the visual encoder and image-token cost (with image KV caching as a key lever); embeddings/rerankers bypass the generation loop and are compute-bound batch workloads; audio/video extend the modality-encoder pattern. The two unifying insights — **non-generation tasks are compute-bound single-forward-passes** (opposite of memory-bound decode) and **multimodal features are cacheable prefixes** (the multimodal extension of prefix caching) — let the inference engineer reason about these workloads using the same cost models (roofline, File 01 §2) and mechanisms (prefix caching, File 03 §6, File 08) as text generation, just applied to the different bottlenecks. As models become natively multimodal (text, image, audio, video in one) and as RAG (embedding + reranking + generation) becomes standard, the engine's role as a unified multi-task platform — serving generation, multimodal, and encoder tasks from one stack — is increasingly central (File 19, File 20), and the techniques here (encoder integration, feature caching, compute-bound batch tuning) are the toolkit for it. The KV cache and prefix caching, central to text generation (File 01 §4, File 03 §6), extend naturally to multimodal (cache the image/audio features) — confirming that the core abstractions of LLM inference generalize across modalities and tasks. An inference engineer who understands text generation deeply — the KV cache, prefix caching, the prefill/decode duality, the roofline — already holds most of what's needed for multimodal and encoder workloads; the additions (modality encoders, feature caching, compute-bound batch tuning) are extensions of the same principles, not a separate discipline. That transferability is why the foundations (Files 01–11) precede the specializations (this file and the others): master the core, and the specializations follow. This is the organizing logic of the entire database, made concrete here: multimodal and embedding serving are not new systems but the familiar text-serving system with a modality encoder bolted on and the generation loop sometimes removed — and recognizing that lets the engineer carry the hard-won text-serving intuition directly into these adjacent domains, adapting only for the modality encoder and the compute-bound encoder-task regime — a small delta on a large shared foundation that the preceding files established in full — which is the reassuring conclusion for any engineer facing a new modality or task: it is mostly the system you already know, with a well-understood delta to learn for each new modality and task.
+### 9.1 What is different
+
+An embedding model converts a text into a vector. It consists of *one forward pass* without decoding. The KV cache is needed at most within the pass, and there are no streams. The vector is taken from the last token, the first token, or the mean of all, depending on how the model was trained. Choosing the wrong pooling gives plausible but poor vectors.
+
+The workload is pure prefill and limited by computation. Everything that improves decoding is irrelevant. What counts is to fill each step with tokens:
+
+```
+time ≈ 2 · P · tokens / (FLOPS · efficiency)
+```
+
+*Example.* Ten million documents of 512 tokens with a model of 0.6B parameters: `2 · 0.6·10⁹ · 5.1·10⁹ = 6.1 · 10¹⁸` operations. An H100 in BF16 at 50% efficiency performs `4.9 · 10¹⁴` per second: 12,400 seconds, or 3.5 hours. This is 800 documents per second. Tokenizing them requires several CPU cores and is easily overlooked.
+
+### 9.2 Serving
+
+```bash
+vllm serve Qwen/Qwen3-Embedding-0.6B --runner pooling
+sglang serve --model-path Qwen/Qwen3-Embedding-0.6B --is-embedding
+```
+
+Both offer OpenAI's `/v1/embeddings` and Cohere's `/v2/embed`. In vLLM, ordinary language models can be converted with `--convert embed`.
+
+**Practical points**
+
+- *Batching:* raise `--max-num-batched-tokens`. Clients should send lists of texts and not one request per text.
+- *Chunked prefill* works for causal models with pooling from the last token. For bidirectional models, a text must fit into one step.
+- *Prefixes:* many models expect an instruction in front of queries, such as "Represent this sentence…". Omitting it lowers retrieval quality without any error message.
+- *Truncated dimensions:* models trained for it allow vectors to be shortened, for example from 1,024 to 256, which saves space in the database.
+- *Is an LLM engine the right tool?* vLLM's documentation says openly that pooling models are supported mainly for convenience, with no guarantee of being faster than Sentence Transformers. For small BERT-type models, specialized servers may be equal or better. The advantage of vLLM and SGLang lies in larger, LLM-based embedding models and in operating everything with one technology.
+
+### 9.3 Token-level embeddings
+
+*Late interaction* models such as ColBERT return one vector per token and compare all pairs. They are more accurate and need much more storage. The output is large: 512 tokens · 128 dimensions · 4 bytes are 262 KB per document, so transfer in a binary format instead of JSON.
+
+### 9.4 A retrieval pipeline from end to end
+
+How do the parts work together for one question to a RAG system?
+
+| Stage | Work | Time |
+|---|---|---|
+| Embed the question | 30 tokens, 0.6B model | 5 ms |
+| Vector search | Database, 10 million vectors | 10–30 ms |
+| Rerank | 50 pairs of 600 tokens, 0.6B model | 75 ms |
+| Generate: prefill | 5 passages, 3,000 tokens, 70B model | 80–100 ms |
+| Generate: decode | 200 tokens at 20 ms | 4 s |
+
+The user's TTFT is about 250 ms, of which a third is reranking. Three remarks:
+
+- *Embeddings and generation should not share a GPU* without control. Indexing ten million documents produces hours of pure prefill, and TPOT of the chat model would suffer all the time. Use separate servers, or run indexing at night with low priority.
+- *Batch the reranker's pairs* in one request.
+- *Quality comes from the first three stages.* An excellent language model cannot answer from the wrong passages. Invest there before you increase the size of the generator.
+
+---
+
+## 10. Reranking, Classification, and Reward Models
+
+**Rerankers** read query and document *together* and return one score. They are more precise than comparing vectors and more expensive, since each pair needs a pass. The usual procedure: embeddings find 100 candidates, and the reranker sorts them.
+
+*Costs:* 100 pairs of 600 tokens with a 0.6B model are `7.2 · 10¹³` operations, about 150 ms on one H100. With query first and document second, all pairs share the prefix with instruction and query, and the prefix cache helps a little. APIs: `/v1/rerank` and `/v1/score`.
+
+**Classifiers** return probabilities for labels, per text or per token. Content filters are a common example. If a guard model checks every request, its latency adds to TTFT. Run it in parallel with the prefill of the main model, and discard the result if the check fails.
+
+**Reward models** score answers during RL. They are often as large as the model being trained, and throughput matters more than latency.
+
+**A note on throughput.** All these models share a property that surprises people who come from text generation: *latency and throughput hardly conflict.* A request needs one or two steps, and a larger batch makes each step longer but clears the queue sooner. Run such servers with large token budgets and at high utilization, 80 to 90%, and watch the queue instead of inter-token latency.
+
+**Classification with a generative model:** ask for one token, restricted to the labels, and read the log-probabilities (File 08 §24). This often replaces a separate classifier, and it can be changed by editing a prompt.
+
+---
+
+## 11. Capacity Planning for a VLM
+
+A service analyses screenshots: 20 requests per second, each with one Full-HD image, 300 text tokens, and 150 output tokens. The model has 32B parameters in FP8.
+
+```
+Encoder:   20 · 30 ms                                  = 0.6 GPU-seconds per second
+Prefill:   20 · 2,340 tokens · 2 · 32·10⁹ operations   = 3.0 PFLOP/s
+           on H100 FP8 at 60% (1.19 PFLOPS)            = 2.5 GPUs
+Decoding:  from the load curve (File 11)               ≈ 1 GPU equivalent
+```
+
+About 4.1 GPUs of pure work, so roughly six at 70% utilization. Then ask: does the task need Full HD? At 1280 × 720, an image has about 900 tokens. The encoder and prefill costs fall by more than half, and four GPUs suffice. *Changing the input resolution saved more than any engine option could.*
+
+---
+
+## 12. Pitfalls
+
+**Wrong number of image tokens.** The error message mentions placeholder tokens. The prompt was built by hand and contains too few or too many. Use the chat template.
+
+**The model ignores the image.** The template did not insert the placeholder, or the image was sent as a plain text URL.
+
+**One request blocks all others.** Somebody sent 50 images or a long video. Set `--limit-mm-per-prompt` and a pixel limit, and return a clear error for larger inputs.
+
+**Results differ between two runs of the same image.** The client scales the image differently, or a cached version from an older processor configuration is used. Clear all caches after changing preprocessing options, because the key contains the file's content and not necessarily every option of your proxy.
+
+**Poor quality compared with the reference.** Preprocessing differs: a different resize method, a limit on pixels, or a fast instead of the original image processor. Compare with the same `--mm-processor-kwargs` on both sides.
+
+**Memory runs out on GPU 0 only.** Preprocessing or feature transfer uses this GPU. Move it to the CPU, or reserve more.
+
+**`Bus error` in containers.** `/dev/shm` is too small. Start with `--shm-size` of several gigabytes or `--ipc=host`.
+
+**High TTFT, low GPU load.** Downloads or preprocessing on the CPU. Add API processes, let clients upload smaller images, enable the preprocessing cache.
+
+**Hit rate near zero with identical images.** Clients re-encode the image for each request, or URLs contain signatures. Hashes refer to content, and a JPEG saved anew has different bytes.
+
+---
+
+## 13. Frequently Asked Questions
+
+**Can I use LoRA with multimodal models?** Yes for the language part, and with restrictions for the encoder (File 18).
+
+**Does speculative decoding work?** Yes, for the text that is generated. N-gram lookup finds nothing in image tokens.
+
+**Should images be sent as URL or base64?** Base64 increases the size by a third and avoids a download by the server, along with its security problems. Within a data center, uploading once and referring to a stored copy is best.
+
+**How many images per request are sensible?** Technically, the context length is the limit. In practice, quality falls when many similar images compete for attention, and TTFT rises linearly. Test with your data. For long documents, it is often better to process pages separately in parallel and to combine the extracted text in a second request. This also uses the prefix cache for the common instruction, and a single failed page can be repeated alone.
+
+**Does the encoder need its own quantization and parallelism settings?** Usually not. Leave it in BF16, use the data-parallel mode if the language model runs with TP, and let the engine choose the attention kernel. Look at it only if a trace shows that the encoder takes more than a fifth of TTFT.
+
+**Is OCR with a VLM better than classical OCR?** For complicated layouts, tables, and handwriting, usually. For millions of clean pages, classical OCR is cheaper by orders of magnitude. Specialized small OCR models run in both engines and lie in between.
+
+**How do I benchmark a VLM?** With real images of realistic sizes. `vllm bench serve` offers a random multimodal data set and VisionArena, and SGLang's tool has image options. Use *different* images, or you will measure the cache.
+
+**Do quantized models see worse?** The language part tolerates FP8 as usual. Encoders are often left in BF16, because they are small and the gain is little.
+
+---
+
+## 14. Key Takeaways
+
+1. **An image is a long prompt with an extra computation in front.** Resolution determines the cost.
+2. **Measure download, preprocessing, encoder, and prefill separately.**
+3. **Content hashes make images cacheable.** Put them early in the prompt, and keep the history stable.
+4. **Three caches save three different things.** Size them for the working set or do without.
+5. **Encoder disaggregation protects text streams** and scales encoders separately, for large models with many images.
+6. **Embeddings and rerankers are pure prefill.** Large batches and enough CPU for tokenization are all that matters.
+7. **Media inputs need their own security rules.**
+
+---
+
+## 15. Source Pointers
+
+- **vLLM:** `docs/features/multimodal_inputs.md`, `docs/design/mm_processing.md`, `docs/features/disagg_encoder.md`, `docs/features/cross_encoder_cache.md`, `docs/design/cuda_graphs_multimodal.md`, `docs/models/pooling_models/`, `docs/usage/security.md`; projects *vLLM-Omni* and *Semantic Router*.
+- **SGLang:** documentation on VLM queries and performance tuning, DP for the encoder, EPD disaggregation, embedding, rerank, classification, and reward models; `srt/multimodal/`, `multimodal_gen/`.
+- **In this database:** File 03 §8 (hash keys), File 08 §10 and §16 (namespaces, cache size), File 10 §10.3 (attention variants), File 13 (long contexts), File 15 (disaggregation).
