@@ -1,6 +1,8 @@
 # LLM Inference Engineering — Overview, Problem Space, and Ecosystem
 
 > **Audience:** AI inference engineers who need to reason about LLM serving systems at the level of kernels, schedulers, memory managers, and distributed-systems architecture. This file establishes the problem space and vocabulary that the rest of the database builds on.
+>
+> **Checked against:** vLLM 0.36.0 (2026-12-25) and SGLang 1.0.1 (2026-12-19). Last revised 2026-12-29.
 
 ---
 
@@ -65,11 +67,25 @@ H100 SXM5 (BF16):  989 TFLOP/s ÷ 3.35 TB/s  ≈ 295 FLOP/byte
 H100 SXM5 (FP8):  1979 TFLOP/s ÷ 3.35 TB/s  ≈ 590 FLOP/byte
 ```
 
-The higher ridge point means H100 needs *even larger* batches to be compute-bound — which is fine, because its larger HBM and bandwidth let it hold more concurrent KV cache. The practical lesson: faster tensor cores raise the bar for "enough batching," so memory capacity and bandwidth, not raw FLOP/s, are usually the binding constraint for decode.
+The ridge point is expressed in FLOP/byte, but what you schedule is tokens. Dividing the ridge by the per-token intensity `2/b` gives the number of tokens per step at which a dense model's weight multiplies stop being bandwidth-bound:
+
+| Accelerator (dense FLOP/s, no sparsity) | Weight format | Peak | Memory bandwidth | Ridge (FLOP/byte) | Break-even tokens/step |
+|---|---|---|---|---|---|
+| A100 SXM 80 GB | BF16 | 0.312 PF | 2.0 TB/s | 156 | 156 |
+| H100 SXM | BF16 | 0.989 PF | 3.35 TB/s | 295 | 295 |
+| H100 SXM | FP8 | 1.98 PF | 3.35 TB/s | 590 | 295 |
+| H200 SXM | FP8 | 1.98 PF | 4.8 TB/s | 412 | 206 |
+| B200 | FP8 | ≈4.5 PF | ≈8 TB/s | ≈562 | ≈281 |
+| MI355X | FP8 | ≈5 PF | 8 TB/s | ≈630 | ≈315 |
+| Rubin | NVFP4 | 35 PF | 19.2 TB/s | ≈1,820 | ≈456 |
+
+Two readings of this table matter. First, halving the bytes per weight halves the bytes read *and* (on hardware with native support) doubles peak FLOP/s, so the break-even token count barely moves when you change precision. Second, each hardware generation has added compute faster than bandwidth, so the batch needed to use the chip fully keeps growing. Memory capacity and bandwidth, not raw FLOP/s, remain the binding constraints for decode.
+
+Mixture-of-Experts models push the break-even point much further out. A token uses only `k` of `E` experts, so an expert's weights are amortized over `B·k/E` tokens rather than `B`. For DeepSeek-V3 (`k=8`, `E=256`) that factor is 32: a batch that would saturate a dense model leaves each expert with a handful of tokens. This is why large MoE models are served with wide expert parallelism and very large global batches (File 05).
 
 ### 2.3 Why this matters for every design decision
 
-Almost every optimization in vLLM and SGLang can be understood as either (a) increasing the achievable batch size at fixed memory (PagedAttention, prefix caching, quantized KV cache), or (b) reducing bytes moved per token (GQA, MLA, quantization), or (c) reclassifying work from the memory-bound decode regime into the compute-bound prefill regime where the hardware is efficient (chunked prefill, disaggregation, speculative decoding). Keep the roofline in mind and the rest of this database becomes a catalog of moves on a single chessboard.
+Almost every optimization in vLLM and SGLang can be understood as (a) increasing the achievable batch size at fixed memory (PagedAttention, prefix caching, quantized KV cache), (b) reducing bytes moved per token (GQA, MLA, quantization, sparse attention), or (c) changing *when and where* work runs so that each phase uses the hardware efficiently (chunked prefill, disaggregation, speculative decoding, which turns idle decode FLOPs into verified tokens). Keep the roofline in mind and the rest of this database becomes a catalog of moves on a single chessboard.
 
 ---
 
@@ -84,7 +100,7 @@ A single LLM request has two phases with opposite performance characteristics.
 This duality is the source of most scheduling innovation in the field:
 
 - **Head-of-line blocking:** If a long prefill and several decodes share one batch step, the prefill's heavy compute delays the decodes, spiking inter-token latency for everyone. **Chunked prefill** (File 04) breaks prefill into bounded pieces so decodes can interleave.
-- **Hardware mismatch:** The ideal GPU for compute-bound prefill (high FLOP/s, e.g. H100) differs from the ideal GPU for bandwidth-bound decode (high HBM bandwidth and capacity). **Prefill–decode disaggregation** (Files 04, 15) runs them on separate, separately-optimized pools.
+- **Interference and hardware mismatch:** Prefill wants FLOP/s; decode wants HBM bandwidth and capacity, and each perturbs the other's latency when they share a GPU. **Prefill–decode disaggregation** (Files 04, 15) runs them on separate, separately-tuned pools. Hardware vendors now build for this split: NVIDIA pairs Vera Rubin NVL72 racks with SRAM-based Groq 3 LPX racks for decode, and Google split its eighth-generation TPU into training (8t) and inference (8i) parts (File 16).
 - **Batching asymmetry:** Decode benefits enormously from batching (it's memory-bound, so amortizing the weight read across many sequences is pure win); prefill is already compute-bound so batching it has diminishing returns past the ridge point.
 
 ---
@@ -137,51 +153,66 @@ KV bytes read per step = 2 · num_kv_heads · head_dim · bytes · context_len �
 At A100 2 TB/s:  327 MB / 2 TB/s  ≈ 164 µs  per decode step  (KV reads alone)
 ```
 
-This is *on top of* reading the weights. As context grows, KV reads come to dominate decode latency — another reason long-context decode is expensive, and why FlashAttention-style kernels that minimize redundant HBM traffic (File 10) are mandatory.
+This is *on top of* reading the weights, and unlike the weights it is not shared: every sequence in the batch reads its own cache. As context grows, KV reads come to dominate decode latency. That pressure explains the current generation of sparse-attention models. DeepSeek Sparse Attention (DSA), introduced with DeepSeek-V3.2 and used by later DeepSeek and GLM-5 models, selects a bounded top-k set of cached positions per query so that the expensive part of the read stops growing with context (Files 13, 15).
 
 ---
 
 ## 5. vLLM: Origin and Significance
 
-**vLLM** originated at UC Berkeley's Sky Computing Lab in 2023, led by Woosuk Kwon and Zhuohan Li with Siyuan Zhuang, Ying Sheng, and collaborators including Ion Stoica. Its foundational contribution is **PagedAttention**, published at SOSP 2023 as *"Efficient Memory Management for Large Language Model Serving with PagedAttention."* The key idea — borrowed directly from operating-system virtual memory — is that the KV cache need not be stored contiguously; it can be partitioned into fixed-size *blocks* mapped through a per-sequence *block table*, eliminating the internal and external fragmentation that crippled earlier serving systems (which pre-allocated worst-case contiguous buffers and achieved <40% memory utilization). PagedAttention is covered exhaustively in File 03.
+**vLLM** originated at UC Berkeley's Sky Computing Lab in 2023, led by Woosuk Kwon and Zhuohan Li with Siyuan Zhuang, Ying Sheng, Lianmin Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica. Its foundational contribution is **PagedAttention**, published at SOSP 2023 as *"Efficient Memory Management for Large Language Model Serving with PagedAttention"* (arXiv 2309.06180). The idea is borrowed from operating-system virtual memory: the KV cache need not be contiguous. It can be split into fixed-size *blocks* mapped through a per-sequence *block table*, which removes external fragmentation and confines internal fragmentation to the last block. The paper measured that earlier systems used only 20.4–38.2% of their KV memory for actual token state. File 03 covers this in detail.
 
-vLLM was open-sourced in June 2023 and saw extremely rapid adoption: it became the de facto open-source serving engine, was integrated by numerous hosted-inference providers, and was contributed to by NVIDIA, AMD, Intel, AWS, Google, and others. It is now a project under the **LF AI & Data Foundation**, with a large contributor base and an Apache 2.0 license. Its design priorities are broad model support, production robustness, and continuous integration of state-of-the-art techniques (FP8, speculative decoding, chunked prefill, disaggregation).
+vLLM was open-sourced in June 2023 and became the most widely deployed open-source serving engine. Three later events shaped the current project:
+
+- **The V1 rewrite.** Through 2025 the original engine ("V0") was replaced by an architecture built around an isolated `EngineCore` process, a single token-budget scheduler, and a hybrid KV cache manager. V0 is gone. In 2026 the GPU worker was rewritten too, as "Model Runner V2", with asynchronous scheduling as the normal mode of operation. Any article that mentions `BlockSpaceManager`, `--swap-space`, or `--num-scheduler-steps` describes software that no longer exists.
+- **Foundation governance.** vLLM became a hosted project of the **PyTorch Foundation** (part of the Linux Foundation) on 7 May 2025. It is Apache-2.0 licensed, and its README counts more than 2,000 contributors.
+- **Commercialization.** Core maintainers founded **Inferact**, announced on 22 January 2026 with a $150 million seed round. The open-source project remains under the foundation.
+
+Releases now arrive about every two weeks. The design priorities are broad model and hardware support (200+ architectures; NVIDIA, AMD, and Intel GPUs, CPUs, and plugins for TPU, Gaudi, Ascend, and others), production robustness, and fast integration of new techniques.
+
+---
 
 ---
 
 ## 6. SGLang: Origin and Significance
 
-**SGLang** ("Structured Generation Language") came out of UC Berkeley and LMSYS in late 2023/2024, led by Lianmin Zheng, Liangsheng Yin, and collaborators. The system paper is *"SGLang: Efficient Execution of Structured Language Model Programs"* (arXiv 2312.07104). SGLang's signature innovation is **RadixAttention** (File 08): automatic, fine-grained KV cache reuse across requests using a radix tree (compressed trie) keyed on token sequences. Where vLLM's prefix caching matches at block granularity, RadixAttention matches at token granularity and naturally handles tree-structured sharing across many concurrent sessions — ideal for multi-turn chat, few-shot prompting, RAG, and tree-of-thought workloads.
+**SGLang** ("Structured Generation Language") came out of UC Berkeley, Stanford, and LMSYS in late 2023, led by Lianmin Zheng, Liangsheng Yin, Ying Sheng, and collaborators. The system paper is *"SGLang: Efficient Execution of Structured Language Model Programs"* (arXiv 2312.07104, NeurIPS 2024). Its signature innovation is **RadixAttention** (File 08): automatic KV reuse across requests through a radix tree keyed on token sequences, with cache-aware scheduling on top. The paper also introduced a frontend language (`gen`, `select`, `fork`, `join`) for multi-call LLM programs. The language still ships, but almost all production use today goes through the OpenAI-compatible server, and the runtime (SRT) is what the project is known for.
 
-SGLang is distinguished by two things beyond RadixAttention. First, it couples a **frontend DSL** (a Python language for expressing multi-call LLM programs with primitives like `gen`, `select`, `fork`, `join`) tightly to its **backend runtime**, enabling whole-program optimizations like structural batching that engine-only systems cannot see. Second, it tends to ship cutting-edge algorithm implementations quickly — RadixAttention, the **XGrammar** constrained-decoding engine (arXiv 2411.15100), data-parallel attention, and aggressive CUDA-graph usage often landed in SGLang ahead of equivalents elsewhere. SGLang is maintained primarily by LMSYS (also responsible for Chatbot Arena and the earlier FastChat), is Apache 2.0 licensed, and is used by several hosted providers.
+SGLang tends to ship systems work for the newest large models early: the zero-overhead (overlap) scheduler in late 2024, large-scale expert parallelism for DeepSeek in May 2025, hierarchical KV caching (HiCache), and unified memory for hybrid-attention models. Version **1.0.0** shipped on 1 December 2026. The 1.0 README describes an engine for language, vision-language, *and* diffusion models, "optimized for agentic workloads, large-scale serving, and RL rollouts".
+
+The project is hosted by **LMSYS**, a non-profit, under Apache 2.0. Its commercial counterpart is **RadixArk**, founded by Ying Sheng and Banghua Zhu, which announced a $100 million seed round in May 2026.
+
+---
 
 ---
 
 ## 7. The Broader Inference Ecosystem
 
-vLLM and SGLang dominate open-source GPU serving, but they live in a crowded ecosystem. Knowing the landscape prevents reinventing wheels and clarifies trade-offs (File 17 compares the major server-class engines in depth).
+vLLM and SGLang dominate open-source GPU serving, but they live in a crowded ecosystem (File 17 compares the server-class engines in depth).
 
-- **TensorRT-LLM (NVIDIA):** Closed-source, ahead-of-time compiled CUDA kernel library with the best raw FLOP utilization on NVIDIA hardware for supported models. Pays for it with long per-model compilation, limited extensibility, and NVIDIA-only deployment. Often deployed behind Triton Inference Server.
-- **TGI — Text Generation Inference (HuggingFace):** Rust HTTP front end + Python backend, deep HuggingFace ecosystem integration, the widest model compatibility, OpenAI-compatible API. Historically trails vLLM on raw throughput.
-- **DeepSpeed-MII (Microsoft):** Built on DeepSpeed Inference; "ragged batching," kernel injection, ZeRO-Inference for MoE/large-model offloading. Slower development pace post-2023.
-- **MLC-LLM (MLC.AI):** Apache TVM-based compilation to *any* backend — CUDA, ROCm, Metal, Vulkan, WebGPU — enabling deployment on phones, browsers, and desktops. Trades server throughput for unmatched portability.
-- **Ollama:** Local-first, llama.cpp backend, dead-simple UX (`ollama run llama3`). Not designed for high-throughput multi-tenant serving (no continuous batching).
-- **llama.cpp:** The reference CPU/edge inference engine; GGUF quantization formats (Q4_K_M, Q5_K_M, etc.), Metal/CUDA/Vulkan backends. Foundational for local and embedded inference.
-- **LMDeploy (Shanghai AI Lab):** TurboMind C++ backend, strong AWQ W4A16 quantization, continuous batching, paged attention. Fast on NVIDIA, smaller community.
-- **Others:** OpenLLM (BentoML, packaging/ops layer), Xinference (multi-model serving), and **Triton Inference Server** as a general orchestration layer that can front any of the above.
+- **TensorRT-LLM (NVIDIA):** Now fully open source on GitHub. The original ahead-of-time compilation flow is gone: release 1.3 (November 2026) removed the TensorRT backend, and `trtllm-build` with it, leaving a PyTorch-native engine. It is often first with kernels for new NVIDIA hardware, and many of those kernels reach vLLM and SGLang through FlashInfer.
+- **TGI (Hugging Face):** Historically important, but in **maintenance mode** since December 2025. Hugging Face's own documentation points new deployments to vLLM and SGLang.
+- **llama.cpp and Ollama:** The reference stack for local and edge inference, with GGUF quantization and CPU, Metal, CUDA, and Vulkan backends. llama.cpp's server does support continuous batching, but neither targets high-concurrency multi-tenant serving.
+- **MLC-LLM:** TVM-based compilation to CUDA, ROCm, Metal, Vulkan, and WebGPU. The same group's **XGrammar** is the default structured-output engine in both vLLM and SGLang.
+- **LMDeploy (Shanghai AI Lab), DeepSpeed-MII (Microsoft), Xinference, OpenLLM:** Smaller communities or packaging layers. MII's development pace has been low since 2024.
+- **Shared kernel libraries:** FlashInfer, FlashAttention, DeepGEMM, DeepEP, FlashMLA, and AMD's AITER supply the fast paths that several engines share.
 
-A useful taxonomy: **server-class throughput engines** (vLLM, SGLang, TensorRT-LLM, TGI, LMDeploy, DeepSpeed-MII), **portability/compilation stacks** (MLC-LLM), **local/edge runtimes** (llama.cpp, Ollama, MLX), and **orchestration layers** (Triton, OpenLLM). This database focuses on the first category, with vLLM and SGLang as the protagonists.
+A second layer has matured *above* the engines. **NVIDIA Dynamo**, **llm-d** (a CNCF sandbox project since March 2026), **AIBrix**, the vLLM **production-stack**, and SGLang's own **sgl-router** handle cluster-level concerns: cache-aware routing, prefill/decode pool management, KV transfer, and autoscaling. NVIDIA's older **Triton Inference Server** is a general model server, unrelated to OpenAI's **Triton** kernel language, which this database mentions far more often.
+
+A useful taxonomy: **server-class engines** (vLLM, SGLang, TensorRT-LLM, LMDeploy), **portability stacks** (MLC-LLM), **local runtimes** (llama.cpp, Ollama, MLX), and **cluster orchestration** (Dynamo, llm-d, AIBrix). This database focuses on the first category.
+
+---
 
 ---
 
 ## 8. Market Context: Why Inference Efficiency Is the Whole Game
 
-The economics make the engineering urgency clear.
+- **Inference dominates lifetime compute cost for a successful model.** A model is trained once and served continuously. Commonly quoted industry estimates put inference at 80–90% of lifetime compute for production models; treat that as an order-of-magnitude figure, since operators rarely publish the split. The implication holds regardless: a 20% throughput gain in the engine is close to a 20% cut in the largest cost line.
+- **Agentic workloads changed the shape of demand.** A coding agent issues dozens to hundreds of calls that share a long, growing prefix. Prefix-cache hit rate, not raw prefill speed, now drives cost for that traffic, and API price lists show it. DeepSeek's December 2026 list price for V4.1-Flash is $0.30 per million uncached input tokens at peak but $0.006 for cached ones, a 50× difference.
+- **Prices fall, but not because GPUs got cheap.** Rental indices in December 2026 put an H100 at roughly $2.7–3.2 per hour, H200 at about $5, B200 at about $8.5, and B300 above $10. Cost per token keeps dropping mainly because of better software, sparser models, lower precision, and more throughput per GPU.
+- **The provider market** builds on these engines. Together AI, Fireworks AI, Baseten, Modal, and many others serve open-weight models on vLLM, SGLang, or derived stacks. Groq and Cerebras compete with specialized hardware; NVIDIA licensed Groq's technology in December 2025 and now sells it as Groq 3 LPX.
+- **For anyone building on open-weight models, the engine is the cost structure.** File 20 works through the economics.
 
-- **Inference dominates lifetime LLM compute cost.** A model is trained once but served billions of times. In production deployments, inference accounts for an estimated **80–90% of total LLM compute spend**. A 20% throughput improvement in the serving engine therefore translates more or less directly into a 20% reduction in the dominant cost line — which is why hyperscalers and startups alike pour engineering into vLLM/SGLang.
-- **The commercial API market** is a layer above these engines. OpenAI, Anthropic, Google, and Mistral run proprietary stacks, while a large tier of providers — **Together AI, Fireworks AI, Anyscale, Modal, Replicate, Baseten, Perplexity** — build their open-weight inference businesses directly on vLLM/SGLang (often forked and customized). **Groq** and **Cerebras** compete on specialized hardware (LPU, wafer-scale) for latency or small-batch throughput. The price of inference is set by how efficiently these engines run on commodity GPUs.
-- **Open-source inference as a moat.** For any company building products on open-weight models (LLaMA, Mistral, Qwen, DeepSeek), the inference engine *is* the cost structure. Mastery of vLLM/SGLang internals — exactly the material in this database — is what separates a 2× cost disadvantage from a 2× advantage.
-- **The price trajectory** tells the story: the cost per token of comparable model quality has fallen by an order of magnitude in two years, driven roughly equally by better hardware (A100 → H100 → H200 → Blackwell) and better software (PagedAttention, continuous batching, quantization, speculative decoding). The software half of that improvement is precisely what vLLM and SGLang deliver.
+---
 
 ---
 
@@ -202,15 +233,16 @@ Read the roofline section (§2) and the KV cache section (§4) of this file unti
 
 ## 10. A Brief Timeline of LLM Inference Systems Research
 
-Understanding where the techniques came from clarifies why the engines are designed as they are.
+- **2017–2019.** The Transformer (Vaswani et al. 2017) establishes the architecture. Shazeer's Multi-Query Attention (2019) is the first widely cited paper to treat the KV cache read as the decode bottleneck.
+- **2022.** **Orca** (Yu et al., OSDI 2022) introduces *iteration-level scheduling* and *selective batching*, the seed of continuous batching. **FlashAttention** (Dao et al.) makes attention IO-aware and stops materializing the `O(n²)` score matrix.
+- **2023.** **PagedAttention** (SOSP 2023) brings virtual-memory ideas to the KV cache and reports 2–4× higher throughput than contemporary systems at equal latency. The same year sees GQA, speculative decoding (Leviathan et al.), GPTQ/AWQ/SmoothQuant, and FlashAttention-2.
+- **2024.** SGLang's **RadixAttention**, chunked prefill (Sarathi-Serve), and prefill–decode disaggregation (DistServe, Splitwise, Mooncake) attack prefix reuse and phase interference. **XGrammar** makes constrained decoding nearly free. DeepSeek-V2 introduces MLA and DeepSeek-V3 ships MTP and FP8 weights. FlashAttention-3 exploits Hopper.
+- **2025.** DeepSeek publishes its serving stack (FlashMLA, DeepEP, DeepGEMM, EPLB) and reports running expert parallelism across 32 prefill GPUs and 144 decode GPUs. vLLM completes the V1 migration, SGLang reproduces large-scale EP, and reasoning models make decode-heavy traffic normal. DeepSeek-V3.2 introduces sparse attention (DSA). Hybrid models (Qwen3-Next, Kimi Linear, Nemotron-H) mix linear and full attention and break the assumption that every layer has the same kind of cache.
+- **2026.** Asynchronous scheduling becomes the default in both engines. KV caches span GPU, host, and shared storage as a matter of course. Block-parallel drafters such as DFlash join EAGLE-3 and MTP for speculative decoding. FP4 formats (NVFP4, MXFP4) move from weights into the KV cache. Models add conditional memory (Engram tables) that engines must place and prefetch. Vera Rubin, MI455X, and TPU 8i reach the market, and both engine teams found companies.
 
-- **2017–2019 — Transformer and the first efficiency moves.** The Transformer (Vaswani et al. 2017) establishes the architecture. Shazeer's Multi-Query Attention (2019) is the first paper to treat the *KV cache* as the inference bottleneck — a remarkably early recognition of what would become the central resource.
-- **2022 — Batching and IO-aware kernels.** **Orca** (Yu et al., OSDI 2022) introduces *iteration-level scheduling* and *selective batching* — the conceptual seed of continuous batching. In parallel, **FlashAttention** (Dao et al.) makes attention IO-aware, removing the `O(n²)` HBM materialization that capped context length. These two ideas — schedule per-iteration, and never materialize the score matrix — are load-bearing for everything after.
-- **2023 — PagedAttention and the serving-systems explosion.** vLLM's **PagedAttention** (SOSP 2023) brings OS-style virtual memory to the KV cache, lifting memory utilization from <40% to >95% and roughly doubling throughput. The same year sees GQA (making large-model KV cache tractable), speculative decoding (Leviathan et al.), and a wave of quantization work (GPTQ, AWQ, SmoothQuant). FlashAttention-2 lands.
-- **2024 — Structured generation, disaggregation, and MoE at scale.** SGLang's **RadixAttention** generalizes prefix caching to a radix tree across sessions. **Chunked prefill** (Sarathi/Sarathi-Serve) and **prefill–decode disaggregation** (DistServe, Mooncake) attack head-of-line blocking. **XGrammar** makes constrained decoding near-free. **DeepSeek-V2/V3** ship MLA and EP128, proving low-rank KV and 128-way expert parallelism in production. FlashAttention-3 exploits Hopper. FP8 inference becomes mainstream.
-- **2025–2026 — Consolidation and hardware diversity.** Disaggregation moves toward production; FlashInfer becomes the default kernel library; AMD MI300X and the NVIDIA Blackwell generation broaden the hardware base; long context (128K+) becomes a baseline expectation rather than a feature. vLLM and SGLang both ship engine rearchitectures (vLLM's V1/EngineCore, SGLang's overlap scheduler) that move scheduling off the critical path.
+The throughline: each advance (a) reduces bytes moved, (b) increases the achievable batch at fixed memory, or (c) reorganizes *when* and *where* work happens so the hardware stays in its efficient regime. The roofline (§2) frames all three.
 
-The throughline: each advance either (a) reduces bytes moved (FlashAttention, GQA, MLA, quantization), (b) increases achievable batch at fixed memory (PagedAttention, prefix caching), or (c) reorganizes *when* and *where* work happens to keep the hardware in its efficient regime (continuous batching, chunked prefill, disaggregation, speculative decoding). The roofline (§2) is the unifying frame for all three.
+---
 
 ---
 
@@ -232,17 +264,17 @@ A useful intuition: training optimization is a *scalar* problem (maximize tokens
 
 ## 12. The Anatomy of a Serving Engine
 
-To orient the reader before the deep dives, here is the component decomposition shared (with naming differences) by vLLM and SGLang. Every serious inference engine has these layers, and the rest of this database is organized around them.
+Every serious inference engine has the layers below, under different names. The rest of the database is organized around them.
 
-1. **API / frontend layer.** Accepts requests (OpenAI-compatible HTTP, or SGLang's program DSL), applies chat templates, tokenizes input, and streams output. Covered in File 07 (vLLM) and Files 08–09 (SGLang frontend and TokenizerManager).
-2. **Scheduler.** The brain: decides each iteration which requests run, admits new requests from a waiting queue, preempts or swaps under memory pressure, and balances prefill against decode (chunked prefill). This is where continuous batching lives. Files 04 (vLLM) and 09 (SGLang).
-3. **KV cache / memory manager.** Allocates and frees KV blocks, maintains block tables, implements copy-on-write and prefix caching/RadixAttention, and handles CPU swap. Files 03 (PagedAttention) and 08 (RadixAttention).
-4. **Model executor / runner.** Builds the packed batch (token IDs, positions, slot mappings, block tables), runs the forward pass, applies sampling, and returns tokens. Files 06 (vLLM) and 09 (SGLang).
-5. **Attention & compute kernels.** FlashAttention/FlashInfer/Triton attention, fused norm/activation/RoPE kernels, quantized matmuls, sampling kernels, CUDA graphs. File 10.
-6. **Distributed runtime.** Tensor/pipeline/expert/sequence parallelism, collective communication (NCCL/RCCL), multi-node coordination. File 05.
-7. **Observability & operations.** Metrics, health checks, autoscaling, graceful shutdown, multi-model and LoRA serving. Files 07, 18, 19.
+1. **API / frontend.** Accepts requests (OpenAI-compatible and Anthropic-compatible HTTP, gRPC, or an offline API), applies chat templates, tokenizes, preprocesses images and audio, and streams output. File 07 (vLLM), Files 08–09 (SGLang).
+2. **Scheduler.** Decides each iteration which requests run and how many tokens each receives, admits new requests, and preempts under memory pressure. Files 04 and 09.
+3. **KV cache manager.** Allocates and frees blocks or pages, finds reusable prefixes, handles several cache types in one model (full, sliding-window, recurrent state), and moves data to host memory or remote storage. Files 03 and 08.
+4. **Model executor / runner.** Turns the scheduler's decision into packed GPU tensors, runs the forward pass, samples, and returns token IDs. In both engines it now overlaps with the scheduler: the CPU plans step N+1 while the GPU runs step N. Files 06 and 09.
+5. **Kernels.** Attention (FlashAttention, FlashInfer/TRTLLM-gen, FlashMLA, Triton), quantized GEMMs, grouped GEMMs for MoE, sampling, CUDA graphs. File 10.
+6. **Distributed runtime.** Tensor, pipeline, expert, data, and context parallelism, and the collectives under them. File 05.
+7. **Cluster and operations.** Routing, disaggregation, autoscaling, metrics, rollout, LoRA and multi-model serving. Files 07, 15, 18, 19.
 
-The request's journey — HTTP in, tokenize, schedule, allocate KV, forward pass through kernels (possibly across many GPUs), sample, detokenize, stream out, free KV — touches every layer. Holding this map in mind makes each subsequent file legible as a zoom-in on one box. The two protagonists differ most in layers 2–3 (SGLang's RadixAttention and program-aware scheduling vs vLLM's PagedAttention and broad scheduler policies) and in layer 1 (SGLang's frontend DSL has no vLLM equivalent), and they increasingly converge in layers 4–6 as both adopt each other's best ideas. Where they diverge and why is the recurring theme of Files 03–11 and the explicit subject of File 17's comparison.
+The two engines differ most in layers 2–3. SGLang organizes its cache as an explicit radix tree and schedules prefill and decode as distinct batches by default. vLLM organizes its cache as a hash table of blocks and has no prefill or decode phase in the scheduler at all, only tokens still to be computed. In layers 4–6 they have converged, often on the same kernels.
 
 ---
 
