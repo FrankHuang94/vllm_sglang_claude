@@ -799,7 +799,7 @@ For the running example, the terms of §4 change with the TP degree:
 
 By the formula of §7, one TP=8 replica costs `28 + 5 + 9 · 300 / 256 = 44 ms` per request: 23 requests per second. Two TP=4 replicas reach `2 · 13.4 = 27`. *At saturation, two small replicas win by 17%.* At low load, the large replica answers with a TPOT of 9 instead of 12 ms.
 
-The general rule: the lowest TP degree at which the model fits with enough KV memory gives the best throughput, and higher degrees buy latency. Exceptions are MoE models, where expert parallelism improves both (File 05 §15), and cases in which the smaller replica has too little memory left for KV.
+The general rule: the lowest TP degree at which the model fits with enough KV memory gives the best throughput, and higher degrees buy latency. Exceptions are MoE models, where expert parallelism improves both (File 05 §10.4), and cases in which the smaller replica has too little memory left for KV.
 
 **When scaling disappoints,** look at: communication over PCIe instead of NVLink, uneven placement of experts, the CPU as a common bottleneck of all ranks, and a client that cannot generate more load.
 

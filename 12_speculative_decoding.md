@@ -1,232 +1,378 @@
-# Speculative Decoding — Algorithms, Implementations, and Integration
+# Speculative Decoding: Algorithms, Implementations, and Integration
 
-> **Standard reference file.** Speculative decoding amortizes the memory-bound cost of decode (read all weights to produce one token) by verifying *multiple* candidate tokens per target forward pass. This file covers the theory, the tree/feature variants (Medusa, EAGLE), the vLLM and SGLang implementations, draft-model management, and MoE considerations. Foundations: File 02 §9. Prerequisites: File 01 §2 (memory-bound decode), File 04 §19 (scheduler interaction), File 10 §18 (tree attention).
-
----
-
-## 1. The Core Idea and Why It Works
-
-Decode is memory-bandwidth-bound (File 01 §2): each step reads the *entire* model weights from HBM to produce *one* token, so the tensor cores idle while memory streams. The key insight of speculative decoding: a single target forward pass can verify *several* token positions in parallel (like a mini-prefill) for nearly the same cost as producing one token — because the cost is dominated by the weight read, which is shared across the verified positions. So if a cheap **draft** can propose several likely-correct tokens, the expensive **target** can verify them all in one weight-read, producing multiple accepted tokens per target pass — amortizing the memory-bound cost across multiple tokens.
-
-This only helps because decode is memory-bound: the target has *spare compute* (the tensor cores were idle) to verify the extra positions almost for free. In a compute-bound regime (large batch, prefill) there's no spare compute and speculation doesn't help (File 02 §9, File 11 §17.3). Speculative decoding is, fundamentally, a way to convert the target's idle compute (during memory-bound decode) into useful work (verifying speculated tokens), trading the otherwise-wasted FLOPs for fewer weight reads per token.
+> **Audience & scope:** How speculative decoding produces several tokens per step without changing the result, which drafting methods exist, what the engines do in detail, when it helps, and when it hurts. File 09 §28 covers its place in SGLang's loop, and File 11 §12.1 its behaviour under load.
+>
+> **Checked against:** vLLM 0.36.0 (`docs/features/speculative_decoding/`, `vllm/v1/worker/gpu/spec_decode/`), SGLang 1.0.1 (`srt/speculative/`), and the cited papers. Last revised 2026-12-29.
 
 ---
 
-## 2. The Algorithm (Leviathan et al. 2023)
+## 1. The Idea
 
-Speculative decoding (Leviathan et al., arXiv 2211.17192; Chen et al. similar) works as follows:
+Decoding one token reads all weights and the entire KV cache of a request, and then uses the arithmetic units for a tiny calculation (File 01 §2). Checking *five* tokens reads the same bytes and calculates five times as much, which is still little. The step takes almost the same time.
 
-1. **Draft:** a small draft model `q` autoregressively proposes `K` tokens `x_1, ..., x_K` (cheap — the draft is ~10× smaller).
-2. **Verify:** the target model `p` processes all `K` proposed positions in *one* forward pass, producing the target's probability distribution `p(x)` at each position (the positions are processed in parallel, like prefill — this is the key efficiency).
-3. **Accept/reject (speculative sampling):** for each position `i` in order, accept the draft token `x_i` with probability `min(1, p(x_i)/q(x_i))`. On the first rejection, sample a corrected token from the adjusted distribution `(p − q)_+` (normalized) and stop accepting further tokens.
-4. **Output:** the accepted tokens (plus the one corrected/bonus token) are emitted; generation continues from there.
+The model cannot produce five tokens at once, because each depends on the one before. But it can *check* five tokens at once if somebody proposes them. Prefill does nothing else: it computes, for all positions in parallel, what the model would have said next.
 
-### 2.1 Why it's lossless
+So:
 
-The crucial property: the accepted sequence is distributed **exactly as if sampled from the target model `p`**. The accept/reject rule (speculative sampling) is constructed so that the combination of "accept with `min(1, p/q)`" and "resample from `(p−q)_+` on rejection" yields the exact target distribution. So speculative decoding is **lossless** — it produces the same output distribution as standard target decoding, just faster. This is not an approximation; the outputs are statistically identical to the target's. This losslessness is why speculative decoding is "free" speedup — no quality trade-off (unlike quantization, which can degrade quality).
+1. A cheap **draft** proposes `k` tokens.
+2. The **target** model processes them in one step and computes its own distribution at each position.
+3. Tokens are accepted from left to right as long as they are compatible with the target's distribution. The first incompatible one is replaced, and the rest is thrown away.
 
-### 2.2 The speedup model
+If three of five proposals are accepted, one step has produced four tokens: three from the draft, and one from the target itself, because its distribution at the point of rejection is already known. In the worst case, one token results, as without speculation.
 
-Let `β` = expected per-token acceptance rate (`β = Σ_x min(p(x), q(x))`, the overlap of the draft and target distributions) and `c` = draft-to-target cost ratio. Expected accepted tokens per target pass `≈ (1 − β^{K+1})/(1 − β)`. Speedup over standard decode:
+The method was published twice at nearly the same time, by Leviathan et al. (arXiv 2211.17192) and Chen et al. (arXiv 2302.01318).
+
+---
+
+## 2. Why the Result Does Not Change
+
+### 2.1 Greedy decoding
+
+At temperature zero, accept a draft token if and only if it equals the target's most probable token. The output is then the same as without speculation, by construction.
+
+### 2.2 Sampling
+
+With sampling, exact equality would be too strict. Let `q(x)` be the draft's probability for the token it proposed, and `p(x)` the target's. **Speculative sampling** accepts with probability
 
 ```
-speedup ≈ E[accepted + 1] / (1 + K·c)
+min(1, p(x) / q(x))
 ```
 
-Worked (File 02 §9.2): `β = 0.7, K = 4, c = 0.1` → numerator ≈ 3.8, denominator ≈ 1.4 → ~2.7×. The speedup rises with acceptance `β` (draft and target agree often) and falls if the draft is too expensive. So the design goals: high acceptance (use a same-family, same-tokenizer draft, run it greedy) and cheap draft (~10× smaller).
+If the token is rejected, the replacement is drawn from what the draft has *underrepresented*:
+
+```
+p'(x) = max(0, p(x) − q(x)) / Σ max(0, p(y) − q(y))
+```
+
+**A check with three tokens.** Draft `q = (0.6, 0.3, 0.1)`, target `p = (0.4, 0.4, 0.2)`.
+
+- Token 1 is proposed with 0.6 and accepted with 0.4/0.6. Contribution: 0.4.
+- Token 2 is proposed with 0.3 and always accepted: 0.3.
+- Token 3 with 0.1, always accepted: 0.1.
+- Rejection happens with probability 0.2. The replacement comes from `(0, 0.1, 0.1)`, normalized `(0, 0.5, 0.5)`: 0.1 each for tokens 2 and 3.
+
+The sums are `0.4, 0.4, 0.2`: exactly the target distribution. This holds for *any* draft, good or bad. A bad draft makes decoding slow and never wrong.
+
+The probability of acceptance at one position is `Σ min(p(x), q(x))`, here 0.8. It measures how much the two distributions overlap.
+
+### 2.3 Block verification
+
+Checking tokens one by one is not optimal. **Block verification** (arXiv 2403.10444) considers the whole proposed block and accepts, on average, somewhat more tokens, still without changing the distribution. SGLang offers it for chain-shaped drafts.
 
 ---
 
-## 3. Tree Speculation
+## 3. How Many Tokens Per Step?
 
-Linear speculation proposes a single chain of `K` tokens. **Tree speculation** proposes a *tree* of candidate continuations, verified together in one target pass, achieving higher expected acceptance for the same target compute.
+If each position is accepted with probability `β`, independently, the expected number of tokens per step is
 
-The idea: instead of betting on one continuation, the draft proposes several alternative tokens at each position, forming a tree of candidate paths. The target verifies the entire tree in one forward pass using a **tree attention mask** (File 10 §18) — each candidate token attends only to its ancestors in the tree. The accept logic then finds the longest accepted path through the tree. Because the tree covers multiple alternatives, the chance that *some* path matches the target is higher than betting on a single chain → higher acceptance, more tokens per target pass. The cost is verifying more positions (the whole tree) per pass, but since decode is memory-bound (spare compute), verifying a tree is nearly as cheap as a chain. Tree speculation is used by Medusa and EAGLE (§4) and requires the tree-attention kernel (File 10 §18).
+```
+E = 1 + β + β² + … + β^k = (1 − β^(k+1)) / (1 − β)
+```
 
----
+| `β` | k=1 | k=2 | k=3 | k=4 | k=6 | k=8 | k=15 |
+|---|---|---|---|---|---|---|---|
+| 0.4 | 1.40 | 1.56 | 1.62 | 1.65 | 1.66 | 1.67 | 1.67 |
+| 0.6 | 1.60 | 1.96 | 2.18 | 2.31 | 2.43 | 2.47 | 2.50 |
+| 0.7 | 1.70 | 2.19 | 2.53 | 2.77 | 3.06 | 3.20 | 3.32 |
+| 0.8 | 1.80 | 2.44 | 2.95 | 3.36 | 3.95 | 4.33 | 4.86 |
+| 0.9 | 1.90 | 2.71 | 3.44 | 4.10 | 5.22 | 6.13 | 8.15 |
 
-## 4. Variants: Medusa and EAGLE
+*(Texts sometimes state the simpler formula `E = k·β`. It is wrong, because a rejection also discards everything after it.)*
 
-### 4.1 Medusa (Cai et al. 2024, arXiv 2401.10774)
+The table shows why draft *quality* is worth more than draft *length*. At `β = 0.6`, going from 4 to 15 draft tokens brings 0.2 tokens. Improving `β` from 0.6 to 0.8 at `k = 4` brings a whole one.
 
-Medusa adds multiple lightweight **prediction heads** to the target model itself — each head predicts a token at a different future offset (head 1 predicts the next token, head 2 the token after, etc.). These heads, trained on top of the frozen target, generate a tree of candidates directly from the target's hidden state, verified with tree attention. The advantage: **no separate draft model** — no second set of weights to host (saving the draft's memory). The disadvantage: the heads' predictions are less accurate than a real draft model (they predict further-out tokens from one hidden state), so acceptance is lower than a good separate draft. Medusa trades draft quality for zero draft-model memory overhead.
+**The speedup** compares the time per token:
 
-### 4.2 EAGLE (arXiv 2401.15077)
+```
+speedup = E · t_step / (t_verify + t_draft)
+```
 
-EAGLE is a **feature-level** draft: instead of predicting tokens from scratch, the EAGLE draft takes the target model's *hidden states* (features) as input and predicts the next features (and thus tokens). Using the target's rich features gives higher acceptance than a token-level draft. EAGLE achieves strong speedups (2–3×+) with a small draft head. **EAGLE-2** improves further with *dynamic* draft-tree construction: it builds the speculation tree adaptively based on each node's acceptance probability, expanding promising branches and pruning unlikely ones — getting more accepted tokens per target pass than a static tree. EAGLE/EAGLE-2 are among the most effective speculative methods and are supported in both engines (SGLang notably, File 09 §25). DeepSeek-V3's MTP heads (File 02 §22) are a related built-in-draft approach.
+*Example.* A step takes 20 ms. Verifying 5 instead of 1 token per request takes 21 ms. A one-layer draft model needs 4 · 0.6 ms = 2.4 ms. With `β = 0.75`, `E = 3.05`. The speedup is `3.05 · 20 / 23.4 = 2.6`.
 
-### 4.3 The spectrum
-
-The variants span a spectrum: separate draft model (highest quality draft, extra memory) → EAGLE (feature-level, high acceptance, small head) → Medusa (token heads, no separate model, lower acceptance) → MTP (built into the model at training). The choice trades draft quality (acceptance rate) against draft cost/memory. EAGLE is often the sweet spot (high acceptance, small overhead); Medusa/MTP avoid a separate model; a separate draft is simplest conceptually. All use tree attention for verification.
-
----
-
-## 5. vLLM Implementation
-
-vLLM's speculative decoding lives in `vllm/spec_decode/` (File 06 §8):
-
-- **`SpecDecodeWorker`** wraps the draft and target models. Per step: (1) run the draft `K` times to propose `K` tokens (plus the logits/probabilities needed for the accept rule); (2) build a "proposal" covering all `K+1` positions; (3) run the target model over those positions in one forward pass (`run_target_model`), producing the target distributions; (4) apply the **`RejectionSampler`** (speculative sampling, §2) to accept/reject; (5) return the accepted tokens.
-- **`BatchExpansionTop1Scorer`** and related machinery handle scoring the proposals against the target at batch scale.
-- **Flags:** `--speculative-model` (the draft checkpoint), `--num-speculative-tokens` (K), `--speculative-draft-tensor-parallel-size` (the draft can use a smaller TP degree than the target, since it's small).
-- **Scheduler integration** (File 04 §19): the scheduler accounts for the variable accepted-tokens-per-step (a sequence advances by 1 to K+1 positions per step) and the larger per-step KV growth (allocate for up to K+1 new tokens).
-
-vLLM supports separate-draft, EAGLE, and Medusa-style speculation, with the draft and target potentially on different CUDA streams to overlap (File 09 §12.2). The rejection sampling at batch scale (many sequences each with their own draft/target distributions) is the implementation's core, and it must be exact (preserving the lossless property, §2.1).
+In practice, `β` is not constant. It falls with the position in the draft, differs between requests, and changes within a text: punctuation and the ends of words are easy, and the beginning of a new thought is hard.
 
 ---
 
-## 6. SGLang Implementation
+## 4. Methods of Drafting
 
-SGLang supports speculative decoding, notably EAGLE, from v0.3+ (File 09 §25):
+### 4.1 Overview
 
-- **`SpecInfo`** tracks the draft tokens / draft tree per sequence (the per-`Req` speculative state).
-- **Tree attention** via a custom FlashInfer extension verifies the candidate tree in one pass (File 10 §18).
-- **`draft_worker` and `target_worker`** alternate, with CUDA-stream overlap (the draft proposing while the target verifies, where the dependency structure allows, File 09 §12.2).
-- **RadixAttention compatibility** (File 08 §27): speculative requests reuse cached prefixes like any other; only accepted tokens' KV becomes part of the permanent cached path, while rejected speculative KV is discarded.
-- **EAGLE-2's dynamic tree** is supported, adapting the speculation tree to acceptance probabilities (§4.2).
+| Family | Examples | Draft cost | Typical acceptance |
+|---|---|---|---|
+| Lookup | N-gram, suffix decoding | Nearly zero | High for repetitive text, near zero otherwise |
+| Separate small model | Draft model, `STANDALONE` | 5–15% of a step per token | Medium |
+| Head on the target's hidden states | Medusa, EAGLE 1–3, MTP | 1–5% per token | High |
+| Block diffusion | DFlash, DSpark, DSpine | 2–8% *for the whole block* | High, and long |
+| The target itself | UNO, single- and double-forward, CLOVER | Varies | Medium to high |
 
-SGLang's early and aggressive EAGLE support reflects its tendency to ship cutting-edge algorithms (File 08 §39). The integration threads speculation through the runtime (state in the `Req`, tree attention in the backend, stream overlap in the executor — File 09 §25).
+### 4.2 Lookup
 
----
+Much of what models write has occurred before: file names, code being edited, quotations from the prompt. **N-gram** lookup searches the last few tokens in the prompt and output, and proposes what followed there. **Suffix decoding** (arXiv 2411.04975) looks for the *longest* matching suffix, also in the answers to earlier requests, and uses frequencies.
 
-## 7. Draft-Model Management
+It needs no training, no memory worth mentioning, and no additional model. For code editing, agents, and RL rollouts, the acceptance is excellent. For creative text, there are rarely any matches, and the slots of the draft are wasted unless the engine skips them.
 
-For separate-draft speculation, managing the draft model is a practical concern:
+### 4.3 Small models
 
-- **Vocabulary compatibility:** the draft *must* share the target's tokenizer/vocabulary — the accept rule compares `p(x)` and `q(x)` over the same token space. A mismatched vocabulary makes speculation impossible.
-- **Size:** the optimal draft is ~10× smaller than the target (e.g. a 7B draft for a 70B target, or a 1B draft for an 8B target) — small enough that `K` draft steps are cheap relative to one target pass (keeping the speedup denominator low, §2.2), large enough for good acceptance.
-- **Same family:** a draft from the same model family/training (LLaMA draft for LLaMA target) has higher acceptance (the distributions overlap more, higher `β`). EAGLE/MTP achieve this by being trained *on* the target.
-- **Memory overhead:** the draft weights (~1/10 of the target) plus the draft's speculation KV. For a 70B target, a 7B draft adds ~14 GB (BF16) or less quantized — modest but non-zero.
-- **Draft temperature:** run the draft greedy (T=0) to maximize acceptance — the draft commits to its single best guess, most likely to match the target; the target uses the user's temperature for the final accepted-token distribution (the losslessness, §2.1, holds regardless).
+A model of the same family with 5 to 10% of the size drafts autoregressively. It works for every target for which a small sibling exists. Its drawbacks are its own KV cache, `k` sequential steps, and the requirement of an equal vocabulary. (vLLM can bridge different vocabularies by restricting drafts to common tokens.)
 
----
+### 4.4 Heads on hidden states
 
-## 8. MoE and Speculative Decoding
+The target's last hidden state contains far more about the next words than the token alone. **Medusa** (arXiv 2401.10774) added several output heads, each predicting one position further ahead. Since the heads do not see each other's guesses, quality falls quickly with distance.
 
-Speculative decoding for MoE models (File 02 §4.2, File 05 §5) has specific considerations:
+**EAGLE** (arXiv 2401.15077) uses a small autoregressive network, usually *one transformer layer*, whose input combines the target's hidden state with the last token. **EAGLE-2** (arXiv 2406.16858) drafts a *tree* that grows where confidence is high. **EAGLE-3** (arXiv 2503.01840) uses features from several layers of the target and trains the draft on its own predictions, so that it copes with its own errors. The paper reports speedups of up to 6.5 times for single requests, and SGLang documents 373 instead of 158 tokens per second for Llama-3.1-8B on an H100.
 
-- **Draft as a dense model approximating sparse MoE:** a natural draft for a MoE target is a small *dense* model approximating it. But MoE models have irregular per-token expert activation, so the acceptance rate can vary by which experts a token would activate.
-- **MTP for MoE:** DeepSeek-V3 uses built-in MTP heads (File 02 §22) as the draft, avoiding a separate model and integrating speculation into the MoE architecture — the draft "knows" the MoE structure.
-- **Verification cost:** verifying `K+1` positions through a MoE target involves the expert routing and (under EP) the all-to-all for each position — speculation interacts with the MoE communication (File 05 §5). The amortization still helps (one weight-read region per pass for multiple tokens) but the MoE communication per verified position adds cost.
-- **Research area:** speculative decoding for MoE is an active area (per-expert drafts, MoE-aware speculation); the general principle (amortize the memory-bound target cost across verified tokens) holds, but the MoE structure (routing, EP communication) complicates the cost model.
+**Multi-token prediction (MTP)** is the same idea built into the model by its makers: extra layers trained together with the target. DeepSeek-V3 and many models since then contain them. It is the simplest choice, since nothing has to be found or trained.
 
----
+### 4.5 Block diffusion
 
-## 9. When Speculative Decoding Helps
+Autoregressive drafting takes `k` sequential steps, however small. For `k = 15`, this dominates. **DFlash** (arXiv 2602.06036) trains a small *diffusion* model that fills in a whole block of masked positions in a *single* forward pass, conditioned on the target's hidden states. The draft cost no longer depends on `k`, so blocks of 8 to 16 tokens become practical. The authors report over 6× acceleration in their experiments and up to 2.5× higher speedup than EAGLE-3.
 
-Synthesizing the conditions (File 11 §17.3):
+Successors address its main weakness, that the positions of a block are guessed without knowing each other: **DSpark** and **DSpine** add a dependence on the predecessor, and DSpark also a trained *confidence* for each position. Checkpoints with such drafters are published along with large models, for example DeepSeek-V4-Flash-DSpark.
 
-- **Decode-bound workloads** (long outputs — reasoning, chat): speculation directly speeds the bottleneck (File 11 §15). High value.
-- **Low-to-moderate batch:** the target has spare compute to verify the extra positions (§1). At high batch (compute-saturated), there's no spare compute and speculation doesn't help (File 02 §9).
-- **High draft-target agreement** (good acceptance `β`): same-family draft, greedy draft, EAGLE/MTP. Low acceptance → little speedup (and wasted draft compute).
-- **Not for prefill-bound workloads** (File 11 §14): prefill is already compute-bound and parallel; speculation is a decode optimization.
+### 4.6 The target as its own draft
 
-Measure the acceptance rate on your workload (~60–70% chat, ~80% code typically) and the batch regime to decide. When the conditions hold (decode-bound, moderate batch, good acceptance), speculation is a ~2× lossless speedup — one of the highest-value, lowest-risk optimizations (no quality cost, §2.1). When they don't (prefill-bound or compute-saturated), it adds draft overhead for little gain. This conditionality is why speculation is the headline lever for reasoning/chat tuning (File 11 §15, §13) and absent from prefill-heavy tuning (File 11 §14).
+**UNO** uses a LoRA adapter that turns the target into a drafter. *Single-forward* models carry mask tokens along in each verification step, so that one pass both verifies the old block and drafts the next one. These methods save the second model and are tied to checkpoints trained for them.
 
 ---
 
-## 10. Synthesis
+## 5. Chains and Trees
 
-Speculative decoding amortizes the memory-bound cost of decode by verifying multiple draft-proposed tokens per target forward pass, exploiting the target's idle compute during memory-bound decode. It is **lossless** (the speculative-sampling accept rule preserves the target's exact output distribution, §2.1) — a rare "free" speedup with no quality trade-off. The variants — separate draft, tree speculation, Medusa (token heads), EAGLE (feature-level, the sweet spot), MTP (built-in) — trade draft quality (acceptance) against draft cost/memory, all using tree attention for verification. Both engines implement it (vLLM's `SpecDecodeWorker`, SGLang's EAGLE), with scheduler integration for the variable accepted-tokens-per-step (File 04 §19) and stream overlap for the draft/target (File 09 §12.2). It helps when decode is the bottleneck and the target has spare compute (moderate batch, long outputs) with good draft acceptance — the conditions of reasoning and chat workloads (File 11 §15). For those workloads it's a ~2× lossless speedup and a major cost lever (File 11 §16); for prefill-bound or compute-saturated workloads it doesn't apply. Speculative decoding exemplifies the database's theme of exploiting the memory-bound nature of decode: just as quantization and GQA *reduce* the bytes read per token, speculation *amortizes* the byte-read across multiple tokens — different mechanisms, same goal of beating the memory-bandwidth bound that dominates decode cost.
+A **chain** proposes one continuation. A **tree** proposes alternatives:
 
----
+```
+            the ─ cat ─ sat
+ "Then" ─<       └ dog
+            a ── man
+```
 
-## 11. The Rejection Sampling Rule, Derived
+The target checks all nodes in one step. An attention mask lets each node see only its ancestors. The longest accepted path wins.
 
-The speculative-sampling accept/reject rule (§2.1) is worth deriving because its correctness is what makes speculation lossless. Given the draft proposes token `x` with probability `q(x)` and the target's true probability is `p(x)`:
+Trees increase the chance that *some* path fits. With two candidates per position, the acceptance of the first position might rise from 0.70 to 0.85. The price is more verified tokens per accepted one. At batch size 1, computation is free, and trees win. With hundreds of requests, the additional tokens compete with other work, and chains win.
 
-- **Accept** `x` with probability `min(1, p(x)/q(x))`.
-- **If rejected**, sample a replacement from the residual distribution `p'(x) = norm((p(x) − q(x))_+)` where `(·)_+ = max(·, 0)` and `norm` renormalizes to sum to 1.
-
-**Why this yields exactly `p`:** the probability that token `x` is the final output is `P(propose x) · P(accept x) + P(reject the proposal) · P(resample x)`. The first term is `q(x) · min(1, p(x)/q(x)) = min(q(x), p(x))`. The second term works out (summing over the rejection cases) to exactly fill the gap so that the total equals `p(x)`. Concretely, when `q(x) ≤ p(x)` (draft underestimates), the token is always accepted (`min(1, p/q) = 1` since `p/q ≥ 1`)... wait, `min(1, p/q)` with `p ≥ q` gives `min(1, ≥1) = 1` — accept always, contributing `q(x)`; the remaining `p(x) − q(x)` comes from the resample path. When `q(x) > p(x)` (draft overestimates), accept with probability `p/q`, contributing `q · p/q = p(x)` directly. Either way the marginal is `p(x)` — the target distribution exactly. This is the mathematical guarantee of losslessness: the rule is designed so the output marginal equals the target's regardless of the draft `q`. A worse draft (lower `β`) just means more rejections (less speedup), never wrong outputs.
-
-### 11.1 Acceptance rate intuition
-
-`β = Σ_x min(p(x), q(x))` is the *overlap* (total variation complement) of the draft and target distributions — how much probability mass they agree on. A perfect draft (`q = p`) gives `β = 1` (every token accepted, maximal speedup); an uncorrelated draft gives low `β` (frequent rejections, little speedup). This is why draft quality (a same-family, greedy draft, or EAGLE's feature-level draft) matters: it raises the distribution overlap `β`, raising the accepted-tokens-per-pass and thus the speedup. The acceptance rate is measurable (count accepted/proposed during serving) and is the key tuning signal for speculation (File 11 §17.2).
+The trend of 2025 and 2026 went to chains with better drafts. Trees complicate KV handling (the accepted path must be compacted), sampling, and CUDA graphs. SGLang still supports them for EAGLE through `--speculative-eagle-topk`. A value of 1 means a chain.
 
 ---
 
-## 12. Worked Speedup Examples
+## 6. What Speculation Costs
 
-Concrete numbers for different scenarios (the model §2.2):
+**Compute.** Each request occupies `k + 1` positions in the verification step instead of one. With 256 requests and `k = 4`, a step has 1,280 tokens. On the 70B example (File 11 §4), these take `1,280 · 0.025 = 32 ms`, more than the whole step took before. From the ridge point on, every additional draft token costs real time.
 
-**Chat, separate 7B draft for 70B target, K=4, β=0.65, c=0.1:**
-- Expected accepted ≈ `(1 − 0.65^5)/(1 − 0.65) ≈ (1 − 0.116)/0.35 ≈ 2.53` tokens, +1 bonus ≈ 3.5.
-- Speedup ≈ `3.5 / (1 + 4·0.1) = 3.5/1.4 ≈ 2.5×`.
+**KV memory.** Slots for unverified tokens must be reserved, `k + 1` per request. For separate drafts, their own KV is added: 1 to 3% for one-layer heads, 5 to 10% for draft models.
 
-**Code, same setup, higher β=0.80** (code is more predictable):
-- Expected accepted ≈ `(1 − 0.8^5)/0.2 ≈ (1 − 0.328)/0.2 ≈ 3.36`, +1 ≈ 4.36.
-- Speedup ≈ `4.36/1.4 ≈ 3.1×`.
+**Draft time.** Small but sequential for autoregressive drafts. The LM head of the draft can dominate. With a vocabulary of 200,000, it is larger than the draft layer itself. Therefore some drafts use a reduced vocabulary of frequent tokens, or a hierarchical head.
 
-**EAGLE, β≈0.8, very cheap draft head c≈0.05, K=5:**
-- Expected accepted ≈ `(1 − 0.8^6)/0.2 ≈ (1 − 0.262)/0.2 ≈ 3.69`, +1 ≈ 4.69.
-- Speedup ≈ `4.69 / (1 + 5·0.05) = 4.69/1.25 ≈ 3.75×`.
-
-The examples show: higher acceptance (code > chat; EAGLE > separate draft) and cheaper draft (EAGLE's small head) both raise the speedup. EAGLE's combination of high acceptance and cheap draft is why it often reaches 3×+ where a separate draft reaches ~2.5×. The numbers also show diminishing returns in `K` (acceptance decays with depth, `β^K` shrinks) — beyond K≈4–6 the marginal accepted token is unlikely, so more `K` adds draft/verification cost for little gain (File 11 §17.2). Tuning `K` to the acceptance-decay curve is part of optimizing speculation.
+**Complexity.** Sampling parameters, grammars, penalties, LoRA, disaggregation, and pipeline parallelism all interact with it. Read the compatibility notes for your combination.
 
 ---
 
-## 13. Speculative Decoding with Quantization and Disaggregation
+## 7. Behaviour Under Load
 
-Speculation composes with other optimizations:
+The simulation from File 11 §12.1 answers the question that matters in production. A 70B model on four H100, prompts of 2,000 and outputs of 300 tokens:
 
-- **+ Quantization:** the draft and/or target can be quantized (File 06 §3). A quantized target's distribution differs slightly from BF16, but speculation is lossless *with respect to whatever target it verifies against* (§2.1) — so speculating against a quantized target yields the quantized target's distribution exactly. The draft can be aggressively quantized (it's just a proposer; the target's accept rule corrects errors). Combining FP8 target + speculation stacks the cost levers (File 11 §16, §38).
-- **+ Disaggregation** (File 04 §10, File 15): the draft can run on the prefill instance and the target on the decode instance, or both on decode — the placement is a design choice. Speculation overlaps with the disaggregated pipeline (File 02 §9.3). DeepSeek's MTP (built-in draft) integrates naturally with its disaggregated MoE serving.
-- **+ Prefix caching:** orthogonal — speculative requests reuse cached prefixes (File 08 §27); only accepted tokens extend the cached path.
+| | TPOT P50 at 1/s | 5/s | 8/s | 10/s | 11/s |
+|---|---|---|---|---|---|
+| None | 12.7 ms | 18 ms | 27 ms | 39 ms | 49 ms |
+| `k = 2`, `β = 0.7` | 6.2 ms | 8.6 ms | 12 ms | 17 ms | 21 ms |
+| `k = 4`, `β = 0.7` | 5.2 ms | 7.3 ms | 11 ms | 16 ms | 20 ms |
+| `k = 4`, `β = 0.4` | 8.9 ms | 14 ms | 24 ms | 41 ms | overloaded |
 
-The composability is why speculation is a clean addition to a tuned stack: it's lossless (no quality interaction), it targets a different bottleneck (decode amortization) than quantization (bytes) or prefix caching (redundant prefill), and it stacks with all of them (File 11 §38). The main interaction to watch is the batch regime (it needs spare target compute, §9) and the acceptance rate (workload-dependent).
+| Goodput (2 s, 50 ms) | 8/s | 10/s | 11/s |
+|---|---|---|---|
+| None | 8.0 | 8.5 | 5.7 |
+| `k = 2`, `β = 0.7` | 8.1 | 9.8 | **10.5** |
+| `k = 4`, `β = 0.7` | 8.1 | 9.8 | 9.5 |
+| `k = 4`, `β = 0.4` | 8.1 | 6.0 | 0 |
+
+**Three effects are at work.** Requests finish sooner, so fewer are active, and less KV is read per step. That is a gain. Verification consumes compute that prefill needs. That is a loss. And rejected tokens turn part of the compute into waste. Good drafts tip the balance to the positive side even at high load, and poor ones to the negative side.
+
+The often repeated rule "speculation helps only at low QPS" is therefore too simple. It holds for weak drafts, long `k`, and workloads limited by computation, such as short contexts on small models.
+
+**A rule for the break-even.** Compare, per accepted token, the bytes saved with the compute wasted:
+
+```
+gain:   (1 − 1/E) · (time for weights and KV per token)
+cost:   ((k + 1)/E − 1) · b
+```
+
+At 10 requests per second in the example with `E = 2.77` and `k = 4`: each request's share of reading per step is 12 ms / 170 for the weights and 0.035 ms for its own KV, together 0.105 ms. Gain: `0.64 · 0.105 = 0.067 ms` per token. Cost: `0.8 · 0.025 = 0.020 ms`. Speculation wins clearly. With `β = 0.4`, `E = 1.65`: gain 0.041, cost 0.051. It loses.
 
 ---
 
-## 14. History and the Broader Landscape
+## 8. Adapting to the Situation
 
-Speculative decoding emerged in 2022–2023 (Leviathan et al., Chen et al.) and rapidly became standard:
-- **Blockwise parallel decoding** (earlier work) predicted multiple tokens with auxiliary heads — a precursor to Medusa.
-- **Speculative decoding** (Leviathan/Chen 2023) formalized the lossless draft-verify-accept scheme with a separate draft.
-- **Medusa** (2024) added the multi-head no-separate-draft approach.
-- **EAGLE/EAGLE-2** (2024) introduced feature-level drafting and dynamic trees — the current high-performers.
-- **Lookahead decoding**, **SpecInfer**, **REST** (retrieval-based drafting), and others explored alternative drafting strategies (n-gram, retrieval, Jacobi iteration).
-- **MTP** (DeepSeek-V3, 2024) built multi-token prediction into the model as a native draft.
+No fixed `k` is right for all loads and texts. Engines have three answers.
 
-The trajectory: from separate drafts → built-in heads/features → architecturally-integrated (MTP), each reducing the draft's overhead while maintaining or raising acceptance. The common thread is the lossless verify-accept core (§2.1, §11) — the drafting strategy varies, but the target's accept rule always guarantees the exact output distribution. Speculative decoding is now a standard feature in production engines (vLLM, SGLang, TensorRT-LLM), and its ideas (multi-token verification, tree attention) have become part of the inference toolkit, especially valuable as reasoning models (long decode, File 15) make decode amortization more important than ever.
+**A table by batch size** (vLLM):
+
+```json
+{"method": "eagle3", "model": "…", "num_speculative_tokens": 4,
+ "num_speculative_tokens_per_batch_size": [[1, 64, 4], [65, 128, 2], [129, 512, 0]]}
+```
+
+Simple and predictable. You must find the values by measurement.
+
+**Adaptive steps** (SGLang, for EAGLE chains): the server tracks accepted lengths per range of batch sizes and switches between prepared configurations, each with its own CUDA graphs.
+
+**Adaptive verification** (vLLM, `enable_adaptive_verification`): the most refined approach. Every draft position of every request gets an estimated probability of survival, from a confidence head or from a small model that is recalibrated during operation. A cost model, measured at startup, tells how expensive each additional token is at the present load. Then the best positions *across all requests* are verified, and the rest is dropped. A request that writes boilerplate may get 8 verified tokens, and its neighbour at a difficult place only 1.
+
+*A small example.* Two requests with estimated acceptance per position of 0.9 and 0.5, `k = 4`, and room for 4 draft tokens. The survival probabilities are `0.90, 0.81, 0.73, 0.66` and `0.50, 0.25, 0.13, 0.06`. The best four are all from the first request, 3.1 expected tokens. An even split of 2 and 2 would give 2.46.
+
+---
+
+## 9. In the Engines
+
+### 9.1 vLLM
+
+All methods are configured through one JSON option:
+
+```bash
+vllm serve $MODEL --speculative-config \
+  '{"method": "mtp", "num_speculative_tokens": 3}'
+
+vllm serve $MODEL --speculative-config \
+  '{"method": "eagle3", "model": "org/draft", "num_speculative_tokens": 4}'
+
+vllm serve $MODEL --speculative-config \
+  '{"method": "suffix", "num_speculative_tokens": 8, "enable_adaptive_verification": true}'
+```
+
+Available methods include `ngram`, `suffix`, `draft_model`, `eagle`, `eagle3`, `mtp`, `dflash`, `dspark`, `dfly`, `single_forward`, and `double_forward`, plus custom ones registered by plugins. The flags `--speculative-model` and `--num-speculative-tokens` of older versions are gone.
+
+In the scheduler, speculation is nothing special (File 04 §19). A request simply has a few more tokens to compute, and rejected ones are subtracted afterwards. Drafting runs in the model runner directly after verification.
+
+### 9.2 SGLang
+
+```bash
+sglang serve --model-path $MODEL --speculative-algorithm EAGLE3 \
+  --speculative-draft-model-path org/draft \
+  --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
+```
+
+Algorithms are `EAGLE`, `EAGLE3`, `NEXTN` (MTP), `DFLASH`, `UNO`, `CLOVER`, `STANDALONE`, and `NGRAM`. For EAGLE, leave the three numbers unset for automatic values, or set all three. With "Spec V2", all model-based methods run with the overlap scheduler (File 09 §28).
+
+### 9.3 One step in detail
+
+What happens in one step of a server with MTP and `k = 2`, for a request whose last verified tokens are `… the cat`?
+
+1. *Input.* The target receives `cat` and the two drafts of the previous step, `sat` and `on`, at positions 100 to 102. It writes KV for all three.
+2. *Forward pass.* It returns three distributions: after `cat`, after `cat sat`, and after `cat sat on`.
+3. *Verification.* `sat` is accepted against the first distribution, and `on` is rejected against the second. The replacement drawn is `quietly`.
+4. *Accounting.* Two new tokens, `sat quietly`. The verified length grows from 101 to 103 tokens. The KV at position 102 belongs to the rejected `on` and will be overwritten.
+5. *Drafting.* From the hidden state after `sat` and the token `quietly`, the MTP layer proposes `in` and `the`.
+6. *Next step.* Input: `quietly in the`, at positions 102 to 104.
+
+All of it happens on the GPU in a single launch sequence. The CPU learns the number of accepted tokens one step later, and it reserves slots for the worst case until then.
+
+### 9.4 Details that matter
+
+**The bonus token.** If all `k` drafts are accepted, the target's distribution after the last one yields one more token for free.
+
+**The draft's KV cache** must follow the target's. After a rejection, both are cut back to the same length. For EAGLE and MTP, the draft's cache for the prompt is built during prefill, which costs a little prefill time.
+
+**Prefix caching** still works. For EAGLE-type drafts, SGLang uses pairs of tokens as keys (File 08 §10), and vLLM discards the last matching block to recompute the necessary hidden states.
+
+**Hybrid models** with recurrent states are more difficult. A state cannot be cut back. The engine must keep states for several positions, or recompute from the last verified one.
+
+**Grammars** produce one mask per draft position and roll back afterwards (File 08 §28).
+
+**With disaggregation,** the draft runs on the decode server. The prefill server only prepares what the draft needs, such as its KV or the last hidden state.
+
+---
+
+## 10. Lossy Variants
+
+Everything so far preserves the output distribution. Some options do not:
+
+- **Relaxed thresholds** accept tokens that are *plausible* instead of exact. SGLang has `--speculative-accept-threshold-single`. Values below 1 are lossy.
+- **FLy** (arXiv 2511.22972), available in vLLM, tolerates a mismatch where the target itself is undecided, if the following tokens fit again. "Big" instead of "large" need not stop the draft.
+
+They increase accepted lengths, perhaps by 20 to 50%. They also produce outputs that the target would not have produced. Whether this matters is an empirical question. Evaluate them as you would evaluate a different model, and tell your users.
+
+---
+
+## 11. Choosing and Tuning
+
+**Which method?**
+
+1. The checkpoint contains MTP layers or a drafter: use it.
+2. A published EAGLE-3 or DFlash-type draft exists for exactly your model: use it, and check on which data it was trained.
+3. Your outputs repeat inputs or earlier outputs (code editing, extraction, agents): try suffix decoding first, or in comparison.
+4. You have your own fine-tuned model and enough traffic: train a draft on *your* outputs. The projects *Speculators* (vLLM) and *SpecForge* (SGLang) provide tools. A few hundred thousand samples and some GPU-days are a typical order of magnitude.
+5. Otherwise: a small model of the same family, or none.
+
+**A draft follows its target.** After fine-tuning the target, acceptance falls, often from 0.75 to 0.6 or less, although everything continues to work. Quantizing the target usually costs little.
+
+**Which `k`?** Begin with 3 for heads and chains, and block size minus one for block drafters. Measure the acceptance per position. Drop positions that are accepted in less than about 25% of cases, or switch on adaptive verification.
+
+**What to monitor:** the average accepted length and the acceptance per position (`vllm:spec_decode_*`, `sglang:spec_accept_length`), TPOT, and above all goodput. A drop in acceptance after a model update means that the draft is outdated.
+
+**How to benchmark.** Real prompts are indispensable. Random tokens give an acceptance near zero, and simple benchmark texts one that is too high. Acceptance also depends on temperature: at 1.0 it is typically lower than at zero.
+
+---
+
+## 12. A Worked Decision
+
+*(Illustrative figures.)* A team serves a reasoning model with 37B active parameters on 8 H200. Median output: 4,000 tokens. TPOT is 18 ms at normal load, and users wait 72 seconds.
+
+- *MTP is included* in the checkpoint. With `k = 1`: `β = 0.82`, `E = 1.82`, and TPOT falls to 10.6 ms.
+- *`k = 3`:* accepted at positions 1 to 3 with 0.82, 0.66, and 0.52, `E = 3.0`. TPOT is 7.2 ms at normal load. At peak load it is 11, compared with 27 without speculation.
+- *A DFlash-type drafter* with a block of 8 reaches `E = 4.1` and 5.6 ms at normal load. At peak load it falls behind, 12 ms, since 9 positions per request must be verified.
+- *With adaptive verification*, it verifies 3.5 positions on average at the peak and reaches 9.5 ms.
+
+The waiting time falls from 72 to 22 seconds. No other single measure in this database has a comparable effect on the experience of a reasoning model's users. Since the users finish sooner, the same hardware serves about a third more of them.
+
+---
+
+## 13. When It Does Not Help
+
+- **Short outputs.** For 5 tokens, prefill dominates.
+- **Offline batch jobs with short contexts** on small models: the GPU is limited by computation.
+- **Very diverse or creative output** at high temperature, with a generic draft.
+- **Languages or domains** that the draft has never seen. Check the acceptance by language. A draft trained on English may bring nothing for Chinese.
+- **When TPOT already meets the target** and throughput is not limited by decoding. Then it only adds complexity.
+
+### 13.1 Three failures seen in practice
+
+**Speed fell after switching it on.** The server ran at 90% of its capacity, with a generic draft and an acceptance of 0.45. Look at the table in §7: this is the last row. Remedy: adaptive verification, a smaller `k`, or a better draft.
+
+**Out of memory at startup.** The draft model, its KV cache, its CUDA graphs, and the reserved slots need memory that the previous configuration had given to the KV pool. SGLang users lower `--mem-fraction-static` or the largest graph batch. vLLM with the extensible cache adapts by itself, but the pool becomes smaller. Check the pool size in the log before and after.
+
+**Acceptance is close to zero although the draft is right.** Typical causes are a draft trained for another version of the target, a wrong layer index for the hidden states, a different chat template, or a missing normalization. Compare with the acceptance stated on the model card, on the same data set, before you tune anything else. A value below half of the published one is a configuration error and not bad luck.
+
+---
+
+## 14. Frequently Asked Questions
+
+**Does it change answers at temperature zero?** In theory never. In practice, batch shapes differ, and rounding can flip ties, as with any change of batch composition (File 10 §24).
+
+**Why does text arrive in jumps?** Because several tokens are accepted per step. Smooth it in the client if it bothers readers.
+
+**Does it save energy?** Per token, usually yes, since reading memory costs more energy than computing. With poor acceptance, no.
+
+**Can draft and target run on different GPUs?** It is possible in principle. Latency between them must be far below the step time, and engines focus on the co-located case.
+
+**Is a larger draft better?** Up to the point where its time exceeds the gain. One layer with access to the target's hidden states beats a separate model many times its size.
+
+**Can I combine methods?** Only one method is active per server. Within suffix decoding, matches from several sources are combined.
 
 ---
 
 ## 15. Key Takeaways
 
-1. **Speculation amortizes the memory-bound decode cost** by verifying multiple draft-proposed tokens per target weight-read, using the target's idle compute (§1).
-2. **It is lossless** — the speculative-sampling accept rule (§2.1, §11) preserves the target's exact output distribution regardless of draft quality. Free speedup, no quality cost.
-3. **Speedup ≈ accepted-tokens / draft-cost** (§2.2), maximized by high acceptance `β` (same-family/greedy/EAGLE draft) and cheap draft (~10× smaller, or built-in heads).
-4. **Variants** trade draft quality vs cost: separate draft, Medusa (heads, no draft), EAGLE (feature-level, sweet spot), MTP (built-in). Tree speculation + tree attention raise acceptance (§§3–4).
-5. **It helps when decode is the bottleneck with spare target compute** (long outputs, moderate batch, good acceptance) — reasoning and chat (File 11 §15) — and not for prefill-bound or compute-saturated workloads (§9).
-6. **It composes** with quantization, disaggregation, and prefix caching (§13), stacking as a clean cost lever (File 11 §16).
-
-Speculative decoding is the third major attack on the memory-bandwidth bound (alongside reducing bytes via quantization/GQA/MLA, and reusing KV via paging/radix caching): it amortizes the unavoidable weight-read across multiple tokens. As decode-heavy reasoning workloads grow, it's an increasingly central optimization — a ~2× lossless speedup that turns the target's wasted idle compute into useful verification, beating the memory bound that would otherwise cap decode at one-token-per-weight-read.
-
----
-
-## 16. The Batch-Regime Dependence, Worked
-
-The most important practical subtlety is that speculation's benefit *depends on the batch size* (§1, §9). Work through why with the roofline (File 01 §2).
-
-At **batch 1** (single user), decode is deeply memory-bound — the target reads all weights to produce one token, tensor cores ~idle. Verifying K+1 positions costs almost the same as one (the weight read dominates), so speculation gives near-full speedup (~`accepted_tokens×`). Speculation is most valuable here.
-
-At **moderate batch** (e.g. 16–32), still memory-bound but the batch already amortizes the weight read across 16–32 sequences. Verifying K+1 positions per sequence multiplies the batch's effective token count by K+1, which uses more of the (still spare) compute — speculation still helps, but the relative gain is smaller (the batch was already getting some amortization).
-
-At **high batch** (e.g. 128+, approaching the ridge point, File 01 §2.2), the target is becoming compute-bound — the tensor cores are busy with the large batch, *no spare compute* to verify speculative positions. Speculation now *competes* for compute with the batch's own work, and the K+1× verification positions can actually slow things down. Speculation stops helping and can hurt.
-
-So speculation's value is **inversely related to batch size**: maximal at batch 1, diminishing as batch grows, gone (or negative) at compute-saturated high batch. This is why it's the headline lever for *low-concurrency, decode-bound* workloads (a single user with a long reasoning chain, File 11 §15) and *not* for high-throughput, high-batch serving (where the batch already amortizes the weight read and there's no spare compute). The practical rule: enable speculation when your operating batch size leaves the target memory-bound (spare compute); measure the actual speedup at your batch (it can be negative at high batch). Engines may dynamically enable/disable speculation based on batch size for this reason. This batch-regime dependence is the single most misunderstood aspect of speculative decoding — it's not universally beneficial, but specifically beneficial in the memory-bound, spare-compute regime that low-batch decode occupies.
+1. **Checking is cheaper than generating** when memory is the bottleneck.
+2. **The output distribution is preserved** for any draft. Quality of the draft affects only speed.
+3. **`E = (1 − β^(k+1))/(1 − β)`.** Improve `β` before you increase `k`.
+4. **Heads on hidden states and block drafters** are today's standard. MTP comes free with many models.
+5. **Good drafts help up to high load, poor ones break the server.** Measure acceptance on your traffic.
+6. **Let the engine adapt** the number of verified tokens to load and confidence.
+7. **Retrain the draft** when the target changes.
 
 ---
 
-## 17. Debugging and Tuning Speculation
+## 16. Source Pointers
 
-Practical signals for speculative decoding (File 11 §17):
-
-- **Acceptance rate** (logged): the key health metric. Low acceptance (<50%) means a poor draft (wrong family, too small, or high draft temperature) — the speedup will be small. Aim for ~60%+ (chat) to ~80% (code).
-- **Effective speedup:** measure tokens/sec with and without speculation *at your operating batch* (§16). If it's not faster, the batch is too high (compute-saturated) or acceptance too low.
-- **K tuning:** sweep `num_speculative_tokens`; acceptance decays with depth, so find where the marginal token stops being accepted (~K=3–5 typically, File 11 §17.2).
-- **Draft cost:** if the draft is too large (cost ratio too high), the denominator in the speedup (§2.2) grows — use a smaller draft or EAGLE/MTP.
-- **Memory:** the draft weights + speculation KV add to memory; ensure it fits (it reduces KV-bound concurrency slightly).
-
-The tuning loop: measure acceptance and effective speedup at the operating batch, adjust the draft (size/family/temperature) and K, and verify the net speedup is positive. If speculation doesn't help, the diagnosis is usually batch too high (§16) or acceptance too low (draft quality) — both measurable, both fixable (lower the operating batch via more replicas, or improve the draft). Speculation rewards measurement: its benefit is workload- and batch-specific, so the only way to know it's helping is to measure the effective speedup in your actual operating regime, not to assume the theoretical ~2× applies. That measurement discipline — verify the effective speedup in your operating regime rather than trusting the headline number — is the recurring lesson, and it applies to speculation as much as to every other lever in the inference toolkit (File 11 §30).
-
+- **Foundations:** arXiv 2211.17192, 2302.01318; trees: SpecInfer (2305.09781); block verification (2403.10444).
+- **Methods:** Medusa (2401.10774), EAGLE (2401.15077), EAGLE-2 (2406.16858), EAGLE-3 (2503.01840), MTP (2404.19737), Lookahead (2402.02057), SuffixDecoding (2411.04975), DFlash (2602.06036), AngelSpec/DFly (2607.25852), FLy (2511.22972).
+- **vLLM:** `docs/features/speculative_decoding/`, especially adaptive verification and dynamic speculative decoding; project *Speculators*.
+- **SGLang:** `srt/speculative/`; documentation on speculative and adaptive speculative decoding; project *SpecForge*.
+- **In this database:** File 04 §19 (scheduling), File 09 §28 (runtime), File 10 §9 (kernels), File 11 §12.1 (load).

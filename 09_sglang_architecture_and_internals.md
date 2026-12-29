@@ -334,7 +334,7 @@ The attention kernel reads row 17 of `req_to_token` to find all 10 slots of A, i
 4. If there is one, run it. Otherwise run one decode step for the running batch.
 ```
 
-A step is therefore *either* prefill *or* decode, unlike in vLLM, which mixes both in each step (File 04 §4).
+A step is therefore *either* prefill *or* decode, unlike in vLLM, which mixes both in each step (File 04 §5).
 
 **Why prefill first?** Waiting requests see their first token as soon as possible, and the decode batch grows quickly, which is good for throughput. **The price:** all running requests pause while a prefill step runs. A burst of prompts produces several prefill steps in a row and a visible gap in every stream.
 

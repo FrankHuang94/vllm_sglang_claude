@@ -509,7 +509,7 @@ With 1,000 tokens in the batch, `k = 8`, and 256 experts, each expert receives 3
 1,000 · 8 / 256 = 31 tokens per expert    →    utilization 31/128 = 24%
 ```
 
-For decoding this is usually acceptable, since reading the expert weights takes longer than the computation anyway. For prefill, a batch of 16,384 tokens gives 512 per expert, and the tiles are full. This is a further reason why MoE models profit so much from large batches (File 05 §15).
+For decoding this is usually acceptable, since reading the expert weights takes longer than the computation anyway. For prefill, a batch of 16,384 tokens gives 512 per expert, and the tiles are full. This is a further reason why MoE models profit so much from large batches (File 05 §10.4).
 
 Some kernels provide smaller tile variants for sparse groups, called *low M* in the code. With tiles of 32 rows, utilization in the example rises from 24% to 97%, at the price of less efficient reuse of the weights in SMEM.
 
