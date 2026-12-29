@@ -203,7 +203,7 @@ class KVCacheBlock:
 
 1. `blocks`：全部 `KVCacheBlock` 对象的列表，以 `block_id` 索引。
 2. `free_block_queue`：贯穿各块自身的**侵入式双向链表**。可以 `O(1)` 地从中间移除一个块，`collections.deque` 做不到。这一操作必不可少：当请求命中一个当前空闲的缓存块时，必须把它从队列中的任意位置取出。
-3. `cached_block_hash_to_block`：从*（块哈希，组 ID）*到保存该内容的一个或多个块的映射。
+3. `cached_block_hash_to_block`：从 *（块哈希，组 ID）* 到保存该内容的一个或多个块的映射。
 4. `null_block`：共享的占位块。滑动窗口层不再需要早期的块时，块表中的对应项指向它，使逻辑索引不发生移动。
 
 ### 5.3 空闲块并不是空块
