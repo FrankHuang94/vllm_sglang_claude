@@ -1,221 +1,392 @@
-# LoRA, PEFT, and Serving Fine-Tuned Models
+# Serving Fine-Tuned Models: LoRA, Multi-Adapter Batching, and Adapter Fleets
 
-> **Standard reference file.** LoRA enables serving many fine-tuned model variants from one base model — the foundation of multi-tenant fine-tuned serving. This file covers LoRA fundamentals, the vLLM and SGLang multi-LoRA implementations (Punica/SGMV kernels), adapter caching, multi-LoRA workload patterns, and QLoRA. Prerequisites: File 06 §14 (vLLM LoRA layer), File 04 §21 (LoRA scheduling), File 07 §7 (LoRA serving API).
+> **Audience & scope:** Engineers who have to serve many variants of a base model, for customers, tasks, or experiments. This file explains the mathematics and size of LoRA adapters, the kernels that mix adapters in one batch, memory and scheduling, configuration in vLLM and SGLang, interaction with other features, economics, and operation.
+>
+> **Checked against:** vLLM 0.36.0 and SGLang 1.0.1 source and documentation. The calculations use Llama-3.1-8B and Llama-3.3-70B. Last revised 2026-12-29.
 
 ---
 
-## 1. LoRA Fundamentals
+## 1. The Idea
 
-**LoRA (Low-Rank Adaptation, Hu et al. 2022, arXiv 2106.09685)** fine-tunes a model by learning a low-rank *update* to its weights, rather than updating the full weights. For a weight matrix `W_0 ∈ ℝ^{d×k}`, LoRA learns a low-rank decomposition `ΔW = B·A` where `B ∈ ℝ^{d×r}`, `A ∈ ℝ^{r×k}`, and the rank `r ≪ min(d, k)`:
+Fine-tuning changes the weights `W` of a model by `ΔW`. LoRA (arXiv 2106.09685) restricts the change to a matrix of low rank:
 
 ```
-W = W_0 + ΔW = W_0 + B·A
-output = x·W = x·W_0 + x·(B·A) = base_output + lora_output
+W' = W + (α / r) · B · A         A: r × d_in      B: d_out × r
 ```
 
-The fine-tuned model's output is the base model's output plus a low-rank correction. During training, only `A` and `B` are learned (the base `W_0` is frozen); during inference, the adapter (`A`, `B`) modifies the base.
-
-### 1.1 The parameter efficiency
-
-The rank `r` is typically 8–64. The adapter parameters (`r·d + r·k`) are a tiny fraction of the full matrix (`d·k`):
+Only `A` and `B` are trained, `W` remains frozen. In inference there are two ways:
 
 ```
-parameter ratio = (r·d + r·k) / (d·k) = r·(d+k)/(d·k) = r·(1/k + 1/d)
-For d = k = 4096, r = 16:  16 · (2/4096) = 0.0078 = 0.78%
+merged:      y = W' · x                              one matrix, no extra cost
+separate:    y = W · x + (α/r) · B · (A · x)         base plus two thin matrices
 ```
 
-So a LoRA adapter is <1% of the base model's parameters — a 70B model's adapter is a few hundred MB (vs 140 GB base). This efficiency is why LoRA dominates fine-tuning: cheap to train (few parameters), cheap to store (small adapter), and — crucially for serving — **many adapters share one base model**.
+The second way is the interesting one. The large part `W · x` is *equal for all adapters*. A server can therefore keep one copy of the base model and compute requests of many adapters in the same batch.
 
-### 1.2 Why LoRA matters for serving
-
-The serving payoff: instead of hosting N separate fine-tuned full models (N × base size), host *one* base model + N small adapters. For a SaaS with 1,000 customer-specific fine-tunes of a 7B model: 1,000 full models = 14 TB (impossible); 1 base + 1,000 adapters = 14 GB + 1,000 × ~64 MB = ~78 GB (feasible). LoRA turns "N fine-tuned models" into "1 base + N small adapters," enabling **multi-tenant fine-tuned serving** — the key use case (§5). The challenge: serving requests for *different* adapters efficiently in one engine (batching across adapters), which the Punica/SGMV kernels solve (§2).
+**Variants** differ in details. rsLoRA scales with `α/√r`. DoRA (arXiv 2402.09353) additionally trains a magnitude per column, which engines often do not support without merging. QLoRA (arXiv 2305.14314) trains on a base with 4-bit weights. For inference, what comes out of it is an ordinary adapter.
 
 ---
 
-## 2. vLLM Multi-LoRA Serving
+## 2. How Large Is an Adapter?
 
-vLLM serves multiple LoRA adapters on one base model (File 06 §14, File 07 §7).
+Each adapted matrix with `d_in` inputs and `d_out` outputs adds `r · (d_in + d_out)` parameters.
 
-### 2.1 The architecture
-
-- **`LoRAManager`** manages the adapter registry — adapters loaded on demand (from HuggingFace Hub or local path), tracked by name.
-- **`LRUCacheWorkerLoRAManager`** handles LRU eviction of adapters from GPU memory when the cache is full.
-- **`LoRARequest`** in the API specifies `lora_name` and `lora_path` per request — routing the request through that adapter.
-- Adapters stored separately from the base model; dynamic switching per request.
-
-### 2.2 The Punica kernels
-
-The core challenge: a single batch may contain requests using *different* adapters. Naively, you'd compute `x·(B·A)` separately per adapter (or materialize the full `ΔW` per adapter — huge). **Punica** (Chen et al. 2023, arXiv 2310.18547) provides CUDA kernels for **batched LoRA with mixed adapters in one batch**:
-
-- **`bgmv` (batched grouped GEMV):** applies each request's adapter in one batched operation, handling a batch where different requests use different adapters.
-- **`bgmv_shrink` (`A·x`, the shrink to rank r)** then **`bgmv_expand` (`B·(A·x)`, the expand back)**: the low-rank computation done in two batched grouped GEMVs, avoiding materializing the full `ΔW` per request.
-
-So a batch with requests for adapters 1, 2, 3 runs the base matmul once (shared) plus the Punica kernels applying each request's adapter — efficiently, in one batched pass. This is what makes mixed-adapter batching practical (the alternative — separate passes per adapter — would destroy batching efficiency).
-
-### 2.3 Memory and limits
-
-- **Per-adapter memory:** `rank × d_model × num_layers × bytes` ≈ for r=16, d=4096, 32 layers, BF16: ~64 MB. Small relative to the base.
-- **`--max-loras`** limits the number of adapters resident in GPU memory simultaneously. LRU eviction when the cache is full; adapters kept in CPU pinned memory for fast reload.
-- **`--max-lora-rank`** sets the maximum supported adapter rank.
-- The scheduler treats adapter slots as a second resource (File 04 §21) — admitting a request needing a non-resident adapter may require evicting/loading one.
-
----
-
-## 3. SGLang LoRA Serving
-
-SGLang's LoRA support mirrors vLLM's architecture:
-
-- **`LoRAManager`** with an adapter registry, on-demand loading, LRU eviction.
-- **SGMV kernels** (Segmented Gather Matrix-Vector, similar to Punica's BGMV) handle batched mixed-adapter LoRA — the same problem (apply different adapters in one batch) with an analogous kernel solution.
-- **`--enable-lora`** flag, `lora_paths` configuration.
-- Integration with RadixAttention: requests using different adapters must not share prefix-cache nodes (the adapter is part of the cache key, File 08 §22) — adapter-A's KV differs from adapter-B's even for the same tokens.
-
-Both engines solve the same core problem (efficient mixed-adapter batching) with analogous kernels (Punica BGMV / SGMV) and management (registry + LRU cache). The mechanisms are nearly identical because the problem (serve many adapters on one base, batch across adapters) is the same.
-
----
-
-## 4. Adapter Caching
-
-Adapters are managed like a cache (the analog of KV caching, File 03 §6):
-
-- **Active adapters in GPU HBM:** the adapters currently in use are resident in GPU memory (small, ~64 MB each).
-- **LRU eviction:** when the adapter cache (`--max-loras` slots) is full and a new adapter is needed, evict the least-recently-used adapter.
-- **CPU pinned memory backing:** evicted adapters are kept in CPU pinned memory for fast reload (faster than re-fetching from disk/Hub).
-- **Pre-loading:** popular adapters can be pre-loaded at startup to avoid first-request latency.
-- **Hit rate:** the adapter cache has a hit rate like any cache — popular adapters stay hot (always resident), the long tail is evicted and reloaded. For power-law adapter popularity (a few hot adapters, many cold), the hot adapters stay cached and the cold ones reload on demand.
-
-The adapter cache is a second cache alongside the KV cache — both LRU-managed, both with GPU/CPU tiering. The adapter cache's working set (the hot adapters) should fit in `--max-loras` slots for a high hit rate (low reload overhead). For a workload with many distinct adapters exceeding `--max-loras`, the cache thrashes (frequent reloads) — the cure is more adapter slots (more GPU memory for adapters) or adapter-aware routing (route requests for the same adapter to the same replica, concentrating each adapter's usage, the LoRA analog of prefix-cache-aware routing, File 08 §35).
-
----
-
-## 5. Multi-LoRA Workload Patterns
-
-The dominant LoRA serving use case is **SaaS multi-tenant fine-tuned serving**:
-
-- **One base model, N customer adapters:** a SaaS offers fine-tuned models to N customers, each with their own LoRA adapter on a shared base. A request is routed to the customer's adapter (customer ID → `lora_name`).
-- **Power-law popularity:** adapter request frequency follows a power law — a few popular adapters (large customers) are always hot; the long tail (small customers) is infrequent. The hot adapters stay cached; the long tail is evicted/reloaded (§4).
-- **Routing:** route requests to the correct adapter (customer ID → adapter); adapter-aware routing across replicas concentrates each adapter's usage (better cache hit rate, §4).
-- **Economics:** hosting N full models is infeasible (N × base); hosting 1 base + N adapters is feasible and cheap (§1.2). LoRA is what makes per-customer fine-tuned serving economical — the core enabler of fine-tuned-model SaaS (File 20).
-
-Other patterns: A/B testing (serve two adapter versions, compare), task-specific adapters (different adapters for different tasks on the same base), and personalization (per-user adapters). All exploit the same mechanism — many small adapters on one base, batched across adapters (Punica/SGMV). The multi-LoRA capability transforms fine-tuned serving from "host N models" (expensive) to "host 1 base + N adapters" (cheap), enabling business models (per-customer fine-tunes, File 20) that full-model serving couldn't support.
-
----
-
-## 6. QLoRA and 4-bit Base + LoRA
-
-**QLoRA** combines a quantized base model with LoRA adapters:
-
-- **The setup:** the base model in 4-bit (NF4/GPTQ, File 06 §3), the LoRA adapters in FP16. This is memory-efficient — the base is 4× smaller (4-bit), and the adapters are small (FP16, but tiny).
-- **The inference path:** load the base model quantized; compute the base output (dequant + matmul, or quantized matmul, File 10 §16.1); compute the LoRA update (`x·B·A` in FP16); add them. The LoRA must be computed in higher precision (FP16) and added to the quantized base's output — so it's not perfectly fused (the base is quantized, the LoRA is FP16, combined at the output).
-- **The overhead:** ~5–10% vs a non-quantized base + LoRA, from the mixed-precision combination (the LoRA path in FP16 alongside the quantized base). But the memory saving (4-bit base) is large.
-- **The use case:** serving fine-tuned models when memory is constrained — a 4-bit base + LoRA fits where an FP16 base + LoRA wouldn't. vLLM supports QLoRA-style serving (quantized base, FP16 LoRA).
-
-QLoRA extends multi-LoRA to memory-constrained settings: the quantized base (small) + many adapters (tiny) fits in less memory, enabling multi-tenant fine-tuned serving on smaller GPUs. It combines two efficiency techniques (quantization for the base, LoRA for the adapters) — the quantized base shrinks the dominant memory (the base), and LoRA enables the many adapters, together making memory-efficient multi-tenant fine-tuned serving possible.
-
----
-
-## 7. The Punica Kernel Mechanics, Deeper
-
-The Punica BGMV kernel (§2.2) solves a specific batching problem worth detailing, because it's what makes mixed-adapter serving efficient. Consider a decode batch of 4 sequences using adapters A1, A1, A2, A3 respectively. The base matmul `x·W_0` is shared (all sequences use the same base) — computed once for the batch. The LoRA updates differ per sequence:
+*Llama-3.1-8B* (4,096 hidden, 14,336 in the MLP, 1,024 for keys and values, 32 layers), all seven matrices per layer:
 
 ```
-seq 0, 1: output += x·(B_A1 · A_A1)
-seq 2:    output += x·(B_A2 · A_A2)
-seq 3:    output += x·(B_A3 · A_A3)
+attention:   q: 8,192   k: 5,120   v: 5,120   o: 8,192     = 26,624
+MLP:         3 · (4,096 + 14,336)                          = 55,296
+per layer and rank:                                          81,920
+r = 16:      81,920 · 16 · 32 layers = 42 million parameters = 84 MB in BF16
 ```
 
-The naive approach computes each adapter's update separately (3 separate matmuls for 3 adapters) — losing the batching across sequences. Punica's **BGMV** instead does this as *batched grouped* operations: `bgmv_shrink` computes `A_i · x_i` for all sequences `i` in one kernel (each sequence uses its own adapter's `A`, gathered by the adapter index), producing the rank-`r` intermediate per sequence; `bgmv_expand` computes `B_i · (intermediate_i)` for all sequences in one kernel, producing the LoRA output per sequence. The "grouped" aspect: the kernel handles a batch where different sequences index different adapters (a gather by adapter index), computing all in one pass. This is the same idea as MoE's grouped GEMM (File 02 §21.3, File 10 §25) — handle a batch where different elements use different weights, in one batched kernel — applied to LoRA adapters. The result: mixed-adapter batches run nearly as efficiently as single-adapter batches (the base matmul shared, the small LoRA updates batched via BGMV), which is what makes serving hundreds of adapters in one engine practical. Without Punica/BGMV, mixed-adapter batching would require per-adapter passes, destroying the batching efficiency that continuous batching (File 04) provides.
+| Rank | 8B model | Share of the parameters | 70B model | Share |
+|---|---|---|---|---|
+| 8 | 42 MB | 0.26% | 207 MB | 0.15% |
+| 16 | 84 MB | 0.52% | 414 MB | 0.29% |
+| 64 | 336 MB | 2.1% | 1.7 GB | 1.2% |
 
-### 7.1 Why low-rank makes it cheap
+With attention matrices only, the size is a third. But that saves at the wrong end: a careful study by Thinking Machines (*LoRA Without Regret*, 2025) found that adapters on the *MLP* matter most, that LoRA equals full fine-tuning for data sets of moderate size, and that small ranks are sufficient for RL.
 
-The LoRA updates are cheap because of the low rank: `bgmv_shrink` is a `[r × d]·[d]` GEMV (small, r≈16), `bgmv_expand` is `[d × r]·[r]` (small). The intermediate is rank-`r` (tiny). So the per-adapter LoRA computation is small relative to the base matmul (`[d × k]·[k]`) — the LoRA adds only `~2·r/k` fraction to the matmul cost (for r=16, k=4096: ~0.78%). This is why multi-LoRA is nearly free in compute (the LoRA updates are tiny) — the cost is the memory (adapters resident) and the slight kernel overhead (BGMV), not the compute. The low-rank structure (LoRA's defining feature, §1) is what makes both the storage (small adapters) and the compute (small updates) cheap, enabling many adapters per engine at minimal cost beyond the base model's.
-
----
-
-## 8. A Worked Multi-LoRA Memory Budget
-
-Quantify multi-LoRA serving for a 7B base model with rank-16 adapters on an 80 GB GPU.
-
-- **Base model (FP16):** 14 GB. (Or 3.5 GB in 4-bit QLoRA, §6.)
-- **Per-adapter memory:** rank 16, d_model 4096, ~32 layers, applied to several matrices (q,k,v,o,gate,up,down ≈ 7 matrices) → roughly `16 · 4096 · 2 (B,A) · 32 · 7 · 2 bytes ≈ 117 MB` per adapter (varies by which matrices the adapter targets; often just attention → less).
-- **Adapter cache:** with `--max-loras 32` (32 resident adapters): `32 · ~64–117 MB ≈ 2–4 GB`.
-- **KV cache:** the remainder (80 − 14 − 4 ≈ 62 GB) for KV — plenty for the 7B base.
-
-So a 7B base + 32 resident adapters uses ~18 GB, leaving ~62 GB for KV — easily fitting. The adapter cache (2–4 GB for 32 adapters) is small relative to the base and KV. For more adapters (say 1,000 total, power-law popularity, §5): 32 resident (hot) + 968 in CPU/disk (cold, reloaded on demand). The GPU holds the base + hot adapters + KV; the cold adapters tier to CPU (fast reload). This budget shows multi-LoRA is memory-cheap: hundreds-to-thousands of adapters served with only the hot ones (tens) resident, each tiny, the base shared. The economics (§1.2): this 7B + 1,000 adapters on one GPU replaces 1,000 separate 7B models (14 TB) — a ~700× memory reduction, the enabler of fine-tuned-model SaaS (§5, File 20).
+(The often quoted figure of 64 MB for rank 16 of an 8B model neglects the non-square matrices.)
 
 ---
 
-## 9. LoRA and Scheduling
+## 3. Three Ways to Serve Variants
 
-Multi-LoRA adds a scheduling dimension (File 04 §21): the scheduler must consider which adapters are resident when forming a batch.
+| | Merge and serve separately | Many adapters on one base | Fully fine-tuned models |
+|---|---|---|---|
+| GPU memory per variant | A whole model | 0.2–2% | A whole model |
+| Cost per token | As base | Base plus a surcharge | As base |
+| Batching across variants | No | **Yes** | No |
+| All fast paths usable | Yes | Not all (§10) | Yes |
+| New variant | Start a server | Load in milliseconds to seconds | Start a server |
+| Sensible for | Few variants with high load each | Many variants with little load each | Changes that LoRA cannot express |
 
-- **Adapter slots as a resource:** beyond KV blocks, the scheduler tracks the `--max-loras` adapter slots. Admitting a request needing a non-resident adapter requires evicting an LRU adapter and loading the new one (a cost).
-- **Batching for resident adapters:** the scheduler prefers to batch requests for already-resident adapters (no load cost), admitting new-adapter requests when adapter-cache room exists. This is a two-resource admission problem (KV blocks AND adapter slots).
-- **Adapter-load overhead:** loading an adapter (from CPU/disk to GPU) adds latency; the scheduler weighs this against admission. Frequent adapter loads (thrashing the adapter cache) hurt — the cure is more adapter slots or adapter-aware routing (§4).
-- **Mixed-adapter batches:** the scheduler forms batches with mixed adapters (Punica handles them, §7); there's no requirement that a batch use one adapter. So the scheduler batches freely across resident adapters.
+**Where is the limit?** Compare *utilization*. If a variant on its own can fill at least one replica, merge it, and serve it as an ordinary model without surcharge. Below that, sharing wins, usually by a wide margin.
 
-The scheduling interaction is a mild generalization of the single-resource (KV) admission control (File 04 §27) to two resources (KV + adapter slots). For most multi-LoRA workloads, the adapter cache (with adequate `--max-loras` and adapter-aware routing) keeps adapters resident, so the adapter-slot resource isn't the binding constraint — KV is, as usual. But for workloads with many distinct adapters and tight `--max-loras`, the adapter slots can bind (frequent reloads), and the scheduler/routing must manage it. Adapter-aware routing (route each adapter's requests to the same replica, §4) is the cluster-level lever, concentrating each adapter's usage so each replica's adapter working set fits its slots — the LoRA analog of prefix-cache-aware routing (File 08 §35).
-
----
-
-## 10. Performance and Trade-offs
-
-Multi-LoRA's performance characteristics:
-
-- **Compute overhead:** ~0.78% per the low-rank analysis (§7.1) — the LoRA updates are tiny relative to the base matmul. Multi-LoRA is nearly free in compute.
-- **Memory overhead:** the resident adapters (tens of MB to a few GB for the cache) — small relative to the base + KV (§8).
-- **Adapter-load latency:** loading a cold adapter (CPU→GPU) adds latency to the first request using it — mitigated by caching/pre-loading (§4).
-- **Mixed-adapter batching:** Punica/SGMV (§7) keep mixed-adapter batches nearly as efficient as single-adapter — so serving many adapters doesn't sacrifice batching throughput.
-- **Quality:** LoRA adapters are fine-tuned models — their quality is the fine-tuning's, served faithfully (the adapter is applied exactly). QLoRA (§6) adds the quantized-base quality consideration (the base is quantized, validate, File 06 §12).
-
-The net: multi-LoRA serves many fine-tuned variants at near the cost of the base model alone — tiny compute overhead, small memory overhead (resident adapters), efficient mixed-adapter batching. This is why it's the dominant fine-tuned-serving approach: the alternative (separate full models) is vastly more expensive (memory, no sharing), while multi-LoRA shares the base and adds only tiny per-adapter cost. For any deployment serving multiple fine-tuned variants (per-customer, per-task, per-user), multi-LoRA is the economical choice, and the engines' support (Punica/SGMV kernels, adapter caching, the scheduling integration) makes it production-ready.
+A hybrid strategy is common in fleets: the two or three largest customers get merged replicas, and all others share.
 
 ---
 
-## 11. Synthesis
+## 4. Many Adapters in One Batch
 
-LoRA (low-rank weight updates) enables serving many fine-tuned model variants from one base model — the foundation of multi-tenant fine-tuned serving (§5). The key insight: a fine-tune is a tiny low-rank adapter (<1% of the base, §1), so N fine-tunes = 1 base + N small adapters (not N full models), a massive memory reduction (§8). The serving challenge — batching requests for *different* adapters in one engine — is solved by the Punica (vLLM) / SGMV (SGLang) kernels (§§2, 7), which apply each request's adapter in one batched grouped operation (like MoE's grouped GEMM, File 10 §25), keeping mixed-adapter batches nearly as efficient as single-adapter. Adapters are cached (LRU, GPU/CPU tiered, §4) like the KV cache, with adapter-aware routing (§9) concentrating usage. QLoRA (§6) extends this to memory-constrained settings (quantized base + FP16 adapters). The result: multi-LoRA serves hundreds-to-thousands of fine-tuned variants at near the base model's cost (tiny per-adapter compute and memory, §10) — the enabler of fine-tuned-model SaaS (per-customer fine-tunes, §5, File 20). LoRA exemplifies a recurring theme: sharing a common resource (the base model) across many variants (adapters), batching across them efficiently (Punica/SGMV) — the same sharing-and-batching pattern as prefix caching (share the prefix KV) and MoE (share the routing). The base model is shared like a prefix; the adapters are the per-request variation; the kernels batch across the variation. Multi-LoRA is the fine-tuned-serving instance of the database's broader theme — share what's common, batch across what varies, and serve the result efficiently — applied to fine-tuned model variants, turning the expensive "many models" into the cheap "one base, many adapters."
+### 4.1 The problem
 
----
+A batch contains 100 requests with 20 different adapters. The base multiplication takes one call. The adapters would require 20 pairs of small multiplications, each with a few rows. Launching a kernel costs several microseconds, regardless of how little it computes. For 32 layers with 7 matrices, this would be `32 · 7 · 20 · 2 = 8,960` launches per step, or about 45 ms at 5 µs. *The base step would take 15.*
 
-## 12. LoRA Serving vs Merged Models vs Full Fine-Tunes
+### 4.2 The solution
 
-There are three ways to serve a fine-tuned model, with different trade-offs:
+**Punica** (arXiv 2310.18547) and **S-LoRA** (arXiv 2311.03285) compute all adapters in *one* kernel. The adapters lie in a common tensor with fixed slots:
 
-- **LoRA serving (adapter applied at inference):** the base + adapter, with the adapter applied dynamically (§§1–2). Enables multi-tenant serving (many adapters, one base, §5) and dynamic adapter switching. Slight per-adapter overhead (§10). The choice for *multi-tenant* fine-tuned serving.
-- **Merged model (adapter merged into the base):** `W = W_0 + B·A` computed once, producing a merged full model. No per-adapter overhead (it's just a model), but it's a *separate full model* (no base sharing) — so for *one* fine-tune served at scale, merging avoids the LoRA overhead, but for *many* fine-tunes, merging loses the base-sharing benefit (N merged models = N × base). Merge for a single high-volume fine-tune; keep adapters separate for many fine-tunes.
-- **Full fine-tune:** the model fully fine-tuned (all weights updated) — a separate full model, no sharing, maximum fine-tuning capacity (not limited to low rank). For when LoRA's low-rank capacity is insufficient (rare) or a single model is served at scale. Most fine-tuning uses LoRA (sufficient capacity, far cheaper); full fine-tunes are for cases needing maximum adaptation.
+```
+A_stack: [slots, r_max, d_in]        B_stack: [slots, d_out, r_max]
+```
 
-The decision: **many fine-tunes, multi-tenant → LoRA serving** (base sharing, the §5 SaaS case); **one high-volume fine-tune → merge** (no per-adapter overhead, but a separate model); **maximum adaptation capacity → full fine-tune** (rare, separate model). For the dominant use case (multi-tenant fine-tuned serving, many adapters), LoRA serving is the clear choice — the base sharing is the whole point. Merging and full fine-tunes apply when there's a single fine-tune served at scale (where the multi-adapter benefit doesn't apply) or when low-rank capacity is insufficient.
+The step's tokens are sorted by adapter. A small table contains, for each adapter in the batch, the number of its tokens and where they begin. One kernel launch processes everything. Each workgroup reads from the table which adapter it is responsible for, loads its tokens and its matrix slice, multiplies, and writes the results back to the original positions:
 
----
+```
+shrink kernel:   h[token] = scale · A_stack[slot] · x[token]        d_in → r
+expand kernel:   y[token] += B_stack[slot] · h[token]               r → d_out
+```
 
-## 13. A Worked SaaS Multi-Tenant Example
+In vLLM, these are the Triton kernels in `vllm/lora/ops/triton_ops/`, `lora_shrink_op.py` and `lora_expand_op.py`. SGLang uses similar Triton kernels, or *CSGMV* (chunked segmented matrix-vector multiplication), which cuts long groups into chunks of equal size for better balance. Per matrix, two additional launches remain, regardless of the number of adapters.
 
-Quantify the SaaS pattern (§5) end to end. A SaaS offers fine-tuned 7B models to 500 customers, each with a rank-16 adapter, on H100 GPUs.
+Punica reported 12 times higher throughput than systems that switch between models, at 2 ms of additional latency per token. S-LoRA served thousands of adapters from one GPU.
 
-- **Without LoRA (separate models):** 500 × 14 GB (7B FP16) = 7 TB — needs ~88 H100s just to hold the models (impossible/absurd for the workload).
-- **With multi-LoRA:** 1 base (14 GB) + 500 adapters (500 × ~100 MB = 50 GB total, but only the hot ones resident, §8). On one H100: base (14 GB) + 32 hot adapters (~3 GB) + KV (~60 GB). The 500 adapters tier (hot in GPU, cold in CPU/disk, §4). **One H100 serves all 500 customers' fine-tuned models** (with adapter caching for the long tail) — vs 88 H100s for separate models. An ~88× hardware reduction.
-- **The economics:** the SaaS can offer per-customer fine-tuned models economically (one base serves all) — a business model (custom fine-tunes per customer) that separate-model serving couldn't support (88× the hardware). Multi-LoRA is what makes fine-tuned-model SaaS viable (File 20).
-- **Operations:** route by customer ID → adapter (§5), adapter-aware routing across replicas (§9) to keep each replica's adapter working set in its slots, pre-load popular customers' adapters (§4). The hot customers (high volume) are always resident; the long tail reloads on demand (fast, from CPU).
+### 4.3 Slot rank
 
-This worked example shows the transformative economics: multi-LoRA turns "500 fine-tuned models" from an 88-GPU impossibility into a 1-GPU (+ caching) reality, enabling the per-customer-fine-tune business model. It's the concrete payoff of LoRA's base-sharing (§1.2) — the reason multi-LoRA serving is a key capability for any platform offering customized models (File 20 §SaaS). The engineering (Punica/SGMV kernels §7, adapter caching §4, adapter-aware routing §9) makes it production-ready, and the economics (88× hardware reduction) make it compelling.
-
----
-
-## 14. Closing
-
-LoRA and multi-LoRA serving turn fine-tuned-model serving from "host N models" (N × base, infeasible at scale) into "host 1 base + N small adapters" (feasible, cheap) — the foundation of multi-tenant fine-tuned serving (§5) and fine-tuned-model SaaS (§13, File 20). The mechanism: low-rank adapters (<1% of the base, §1) applied at inference, batched across adapters by the Punica/SGMV kernels (§§2, 7) so mixed-adapter batches run efficiently, with adapters cached (LRU, tiered, §4) and routed (adapter-aware, §9). The compute and memory overhead are tiny (§§7.1, 8, 10), so many adapters are served at near the base model's cost. QLoRA (§6) extends this to memory-constrained settings. The economics (§13) are transformative — an ~88× hardware reduction for a 500-customer SaaS — enabling business models that full-model serving couldn't support. Multi-LoRA exemplifies the database's sharing-and-batching theme (share the base, batch across adapters), the fine-tuned-serving counterpart to prefix caching (share the prefix) and MoE (share the routing). For any deployment serving multiple fine-tuned variants, multi-LoRA is the economical choice, production-ready in both engines. With LoRA serving covered, File 19 turns to production operations (reliability, observability, cost optimization) and File 20 to the business and ecosystem context — completing the practical and business picture of LLM inference engineering, of which efficient fine-tuned serving (this file) is an important capability.
+All slots have the same size `r_max`, set at start-up. An adapter with rank 8 in a slot for rank 64 wastes seven eighths of the slot, and the kernel may compute with zeros. *Choose `r_max` as small as your largest adapter.* A single customer with rank 256 raises the memory of all slots by a factor of 16 compared to 16. In this case, a second pool of replicas is better.
 
 ---
 
-## 15. PEFT Beyond LoRA
+## 5. What It Costs
 
-LoRA is the dominant Parameter-Efficient Fine-Tuning (PEFT) method, but the family is broader, and some variants affect serving:
+**Arithmetic: almost nothing.** For rank 16, 0.5% more operations.
 
-- **LoRA variants:** **DoRA** (weight-decomposed LoRA), **rsLoRA** (rank-stabilized), **LoRA+** (different learning rates for A and B) — refinements that improve fine-tuning quality while keeping the same low-rank serving structure (the adapter is still `B·A`, served identically). Serving treats them like LoRA.
-- **Prefix/prompt tuning:** learn soft prompt embeddings (virtual tokens) prepended to the input, rather than weight updates. Served by prepending the learned embeddings — a different mechanism (no weight adapter), with its own (small) per-variant cost.
-- **(IA)³, adapters (Houlsby):** other PEFT methods inserting small trainable modules. Less common for serving than LoRA.
+**Memory traffic: little.** In a decode step with FP8 weights for 8B, 100 requests at 1,500 tokens, and 20 adapters of rank 16:
 
-For serving, **LoRA dominates** because its low-rank weight-update structure (§1) enables the efficient multi-adapter serving (Punica/SGMV, §7) and base sharing (§1.2) that the SaaS use case needs. The LoRA variants (DoRA etc.) share this structure (served like LoRA). Other PEFT methods (prompt tuning, adapters) are less common in multi-tenant serving (LoRA's combination of quality, efficiency, and serving-friendliness won out). So for serving fine-tuned models, LoRA (and its variants) is the method to support, and the engines' LoRA infrastructure (this file) covers it. The PEFT landscape is broad, but LoRA's serving advantages made it the standard — which is why this file (and the engines) focus on it. An inference engineer serving fine-tuned models will overwhelmingly serve LoRA adapters, and the multi-LoRA capability (Punica/SGMV, adapter caching, adapter-aware routing) is the relevant infrastructure — the practical toolkit for the increasingly common requirement of serving many customized model variants from shared base models, economically and at scale, which the multi-tenant fine-tuned-serving market increasingly demands as per-customer and per-use-case customization becomes a standard product feature across the AI products industry, from enterprise assistants to consumer personalization to domain-specialized professional tools and well beyond into every customizable AI offering.
+```
+base weights:   8.0 GB
+KV:             9.8 GB
+adapters:       20 · 84 MB = 1.7 GB      +9%
+```
 
+**Kernel launches: noticeable for small models.** Two more kernels per matrix, plus index operations. For an 8B model with small batches, the step may become 20 to 40% longer, and for a 70B model with large batches 5 to 10%. (Orders of magnitude; measure your own.)
+
+**Lost optimizations: often the largest item.** Fused kernels cannot be used if an adapter intervenes between the fused operations. Some fast MoE backends do not support LoRA at all (§10). And enabling LoRA costs something *even if no request uses an adapter*. If only a few customers use adapters, separate replicas with and without LoRA support.
+
+---
+
+## 6. The Adapter Hierarchy
+
+Adapters are cached like KV blocks:
+
+```
+GPU slots        8–64 adapters       used in the current batch
+   ↕ 2–10 ms
+host memory      hundreds            ready to be loaded
+   ↕ 0.1–2 s
+local disk       thousands
+   ↕ seconds
+object storage   all
+```
+
+An adapter of rank 16 for the 70B model has 414 MB, divided among four GPUs: 2 ms over PCIe 5.0. At rank 64, 8 ms. From the network at 1 GB/s: 0.4 to 1.7 s, plus parsing and conversion.
+
+**How many slots?** Popularity is usually very uneven. For a Zipf distribution, in which the *k*-th adapter is used in proportion to `1/k`, a simulation with LRU eviction gives:
+
+| Slots | Hit rate with 100 adapters | With 1,000 adapters |
+|---|---|---|
+| 8 | 34% | 18% |
+| 16 | 51% | 28% |
+| 32 | 69% | 39% |
+| 64 | 88% | 50% |
+| 128 | 100% | 62% |
+
+There is a second lower limit: the number of *different* adapters in a batch. With 100 running requests drawn from 100 adapters, there are 41 different ones on average, and with 1,000 adapters 63. With fewer slots, requests wait although the batch has room.
+
+**Memory for slots** is taken from the KV pool. 32 slots of rank 16 for 8B are 2.7 GB, for which 40,000 tokens of KV in FP8 would fit. That is the exchange rate to consider.
+
+---
+
+## 7. Scheduling
+
+A request can start only if its adapter has a slot. The scheduler thus manages two scarce resources at once, KV and slots.
+
+**vLLM** goes through the queue and skips requests whose adapter would exceed `max_loras` in the batch. They stay at the front. The next request with an adapter that is already active is admitted (File 04). This keeps the batch full and can delay rare adapters as long as popular ones never pause.
+
+**SGLang** behaves similarly and offers a remedy: with `--lora-drain-wait-threshold`, the scheduler stops admitting requests for a running adapter as soon as another one has waited longer than the threshold. The slot becomes free after the last request of the running adapter has finished.
+
+**Loading during operation.** If loading blocks the scheduler, each miss delays *all* requests by some milliseconds. SGLang's `--enable-lora-overlap-loading` loads in parallel to computation. The documentation points out a disadvantage: adapters become ready one after another, so prefills that could have run together run separately. Four adapters with 2 ms loading and 20 ms prefill take 28 ms in the simple way, and more than 80 ms in the overlapped way in the worst case. Overlapping is worthwhile when loading takes long compared to prefill.
+
+**Pin important adapters,** so that they are never evicted: in SGLang with `"pinned": true` in `--lora-paths`.
+
+---
+
+## 8. Prefix Caching
+
+Adapters change keys and values. The KV of a system prompt computed with adapter A is wrong for adapter B. Both engines therefore include the adapter in the key: vLLM as part of the block hash, and SGLang as a separate branch in the tree.
+
+**Consequence:** 200 customers with the same system prompt of 2,000 tokens need 200 copies, 66 GB in the 70B example in FP8. The hit rate for rarely used adapters is poor, and so is TTFT.
+
+What helps:
+
+- Adapters replace long instructions. A fine-tuned model often needs a prompt of 100 instead of 2,000 tokens. *This is one of the best arguments for fine-tuning at all.*
+- Route each adapter to few replicas (§13).
+- A host cache for KV.
+
+If an adapter changes *only MLP matrices of the last layers*, the KV of the earlier layers would be equal. No engine exploits this at present.
+
+---
+
+## 9. Configuration
+
+### 9.1 vLLM
+
+```bash
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --enable-lora --max-loras 16 --max-lora-rank 16 --max-cpu-loras 200 \
+  --lora-modules sql=/adapters/sql support=/adapters/support
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--max-loras` | **1** | Different adapters in one batch. *Almost always too small* |
+| `--max-lora-rank` | 16 | Slot size: 1, 8, 16, 32, 64, 128, 256, 320, or 512 |
+| `--max-cpu-loras` | as `--max-loras` | Adapters in host memory |
+| `--fully-sharded-loras` | off | Divide both matrices among TP ranks. Pays with high rank or high TP |
+| `--enable-tower-connector-lora` | off | Adapters for vision encoders, experimental |
+
+With the default of `--max-loras 1`, requests with different adapters run one after another, and the whole purpose is defeated. This is the most frequent configuration error.
+
+A request selects its adapter through the `model` field: `"model": "sql"`. `/v1/models` lists all of them.
+
+### 9.2 SGLang
+
+```bash
+sglang serve --model-path meta-llama/Llama-3.1-8B-Instruct \
+  --enable-lora --max-device-loras 16 --max-host-loras 200 \
+  --max-lora-rank 16 --lora-target-modules all \
+  --lora-paths sql=/adapters/sql support=/adapters/support
+```
+
+Requests write `"model": "meta-llama/Llama-3.1-8B-Instruct:sql"`, or `lora_path` in the native API. The default is 8 slots. The base model without an adapter occupies one of them. The older names `--max-loras-per-batch` and `--max-loaded-loras` are deprecated.
+
+### 9.3 Loading at run time
+
+| | vLLM | SGLang |
+|---|---|---|
+| Endpoint | `/v1/load_lora_adapter`, `/v1/unload_lora_adapter` | `/load_lora_adapter`, `/unload_lora_adapter` |
+| Permission | `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` | `--admin-api-key` |
+| Loading on demand | Resolver plugins for directories, Hugging Face Hub, or your own storage | Through the application |
+
+Specify rank and target modules at start-up when loading at run time. The engine cannot enlarge slots later.
+
+With a *resolver*, vLLM reacts to an unknown model name by fetching the adapter from storage. This is the most convenient solution for thousands of adapters. vLLM's documentation warns against dynamic loading outside of trusted environments: whoever can determine the path can make the server load any file.
+
+---
+
+## 10. Combinations
+
+| With | State |
+|---|---|
+| Tensor parallelism | Works. By default, one of the two matrices is sharded and the other replicated |
+| Pipeline parallelism | Works. In SGLang, micro-batches share the slots |
+| Prefix caching, chunked prefill | Works |
+| Quantized base (FP8, INT4) | Works. The adapter runs in BF16 beside it |
+| Speculative decoding | Limited. The drafter does not use the adapter, so acceptance falls. vLLM's compatibility table still marks the combination as unsupported, although the code handles parts of it. Test it |
+| MoE models | Works with certain backends. The fastest, such as Mega MoE, are excluded |
+| Dual batch overlap | Not with LoRA in vLLM |
+| DP attention | Works in SGLang with the Triton backend |
+| Multimodal | Language part yes, encoder experimental |
+| Embedding and classification | Works, including adapted classification heads |
+| RL weight updates | Adapters can be exchanged instead of the whole model (§14) |
+
+**MoE.** Adapters on experts exist in two layouts, one per expert ("2D") and stacked ("3D"). With `--enable-mixed-moe-lora-format`, vLLM accepts both, but relies on your declaration. A wrong one can produce wrong output *without an error*. A rank-16 adapter on all 256 experts of a layer is also large: it multiplies the usual size by the number of experts. Many training setups therefore adapt only attention and shared parts, or use one common adapter for all experts.
+
+**MLA.** The up-projections for keys and values are absorbed into other operations (File 15 §10). Adapters on these matrices need special treatment, which both engines have implemented for the common models.
+
+---
+
+## 11. Quantized Base Models
+
+Three precisions can differ: base weights, adapter, and the precision in which the adapter was *trained*.
+
+An adapter compensates for errors of the base with which it was trained. If trained on BF16 and served on INT4, it meets a slightly different model. In most cases, the loss is small, and sometimes it is noticeable. The best order:
+
+1. Train on the same quantized base that will be served.
+2. If this is impossible, evaluate the combination and not only the parts.
+3. When merging: merge in BF16, *then* quantize, then evaluate. Merging into already quantized weights rounds small changes away. An adapter's change is often smaller than a quantization step.
+
+The computational surcharge of an adapter is relatively higher on a quantized base, because the base has become faster.
+
+---
+
+## 12. Economics
+
+*(Illustrative.)* A software company offers its product to 300 customers. Each has an adapter of rank 16 for a model of the 8B class. All customers together send 60 requests per second at peak, 1,000 prompt tokens and 200 output tokens each, distributed very unevenly.
+
+| Approach | GPUs | Cost per month at $3 per hour |
+|---|---|---|
+| One GPU per customer | 300 | $657,000 |
+| Merged models with start on demand | about 60, with waiting times of a minute | $131,000 |
+| Multi-LoRA on shared H100 | 4 | $8,800 |
+| Multi-LoRA for 295, merged replicas for the 5 largest | 7 | $15,300 |
+
+The sharing factor is 75. The fourth row is worthwhile if the large customers demand isolation or need features that LoRA excludes.
+
+**Pricing.** The surcharge for tokens of an adapter is small. The fixed costs per adapter (storage, evaluation, support) dominate for rare users. A monthly base fee per adapter reflects this better than a higher token price.
+
+**And do you need the adapter at all?** Before fine-tuning, exhaust prompts, examples, and retrieval. Fine-tuning binds you to a base model: with every change of base, all 300 adapters must be trained and evaluated again. This is by far the largest hidden cost.
+
+---
+
+## 13. Many Replicas
+
+With one replica, all adapters are there. With twenty, the question is *which adapter runs where*.
+
+**Every adapter everywhere:** each replica sees the full variety, slots are exchanged constantly, and hit rates of KV are poor.
+
+**Consistent hashing** assigns each adapter to 2 or 3 replicas. Each replica then sees only a tenth of the adapters, and its slots suffice. A simulation with the 1,000 adapters of §6 and 20 replicas:
+
+| Routing | Hit rate, 32 slots | 64 slots | Load of the busiest replica against the mean |
+|---|---|---|---|
+| Random | 39% | 50% | 1.0 |
+| 2 fixed replicas per adapter | 82% | **94%** | **1.4** |
+| 3 fixed replicas | 73% | 87% | 1.0 |
+| 2 replicas, the 10 most popular everywhere | 73% | 90% | 1.0 |
+
+With two replicas per adapter, the hit rate is best and the load is unbalanced: the most popular adapter receives 13% of the traffic, and two of twenty replicas can only take 10%. **Popular adapters therefore need more replicas.** The last row solves this with a simple rule. In practice, the router should extend the set of replicas automatically when queues grow.
+
+Tools: *AIBrix* and *llm-d* know which replica has loaded which adapter, and *Dynamo* supports routing by adapter. A few lines in a gateway are enough at the beginning, with a hash over the `model` field instead of the prompt.
+
+---
+
+## 14. Adapters in Training Loops
+
+RL with LoRA has a practical advantage: after each step, only the adapter has to be transferred, 84 MB instead of 16 GB for the 8B model. The engine loads it as a *new version* under a new name, while running requests continue with the old one. Prefix caching stays correct, since the adapter is part of the key.
+
+A second use is *experimentation*: twenty variants of a fine-tuning run as adapters in one server, evaluated at the same time on the same questions, on one GPU instead of twenty.
+
+---
+
+## 15. Operation
+
+**Versions.** Names such as `customer42@v7` and never overwriting. If you load a new file under an old name, half of the replicas serve the old version for some time, and the KV cache may contain values from before. Load the new version, switch the alias in the gateway, and unload the old one after its last request.
+
+**Validation before activation.** For each adapter: file format Safetensors only, base model and target modules match, rank within the limit, no NaN, ten test prompts with plausible output, and a small evaluation. An adapter with NaN values can affect only its own requests, but its customers notice immediately.
+
+**Security.** Adapters are foreign data when customers upload them. Do not accept pickle files. Do not allow paths determined by users. Keep the adapter name bound to the authenticated customer in the gateway, since *otherwise anybody can use another customer's model by its name*.
+
+**Metrics.** Per adapter: requests, queue time, TTFT, errors. Per server: active and waiting adapters, loads per minute. A rising number of loads per minute is the first sign of too few slots.
+
+**Fairness.** Limits per customer at the gateway. Otherwise, a batch job of one customer occupies all places (File 07 §12).
+
+**Load tests.** Use the real distribution of adapters, including the long tail. A test with a single adapter shows neither slot misses nor lost prefix hits nor small groups in the kernels. A useful series: base model only with LoRA switched off; base model only with LoRA switched on (shows the fixed surcharge); one adapter; the real mixture with all adapters preloaded; the real mixture from a cold start. The differences between neighbouring steps show the cost of each effect separately.
+
+---
+
+## 16. Other Methods
+
+- **Prompt tuning and prefix tuning** learn vectors that are placed before the prompt. Serving is possible through prompt embeddings. LoRA has displaced them.
+- **Adapters with additional layers** require model changes, and engines do not support them generally.
+- **Full fine-tuning of small models** is the obvious alternative: an 8B model trained by distillation from a large one, served as an ordinary model. If the load is sufficient, it is the simplest solution.
+- **Steering vectors** add a direction to the hidden states. They work through plugins or hooks.
+
+---
+
+## 17. Pitfalls
+
+**All answers sound like the base model.** The adapter was not selected: a wrong `model` name, or the wrapper did not find the target modules. Compare log-probabilities with and without the adapter for one prompt. They must differ.
+
+**Quality is lower than in training.** A different chat template, a missing scaling factor (rsLoRA), a quantized base, or modules that the engine ignores, such as embeddings and the output head. vLLM skips them unless `--enable-lora-embedding-modules` or a list of target modules is given.
+
+**Throughput collapses with many customers.** Count the slots. Then the ranks.
+
+**Memory runs out at start-up.** `slots × rank` is too large. 64 slots of rank 64 for the 70B model take 106 GB.
+
+**First request of a customer is slow.** Disk or network. Preload the most popular adapters.
+
+**A rare customer waits for minutes.** Starvation (§7). Set a drain threshold, or distribute differently.
+
+---
+
+## 18. Frequently Asked Questions
+
+**Can a request use two adapters at once?** Not in the normal API of either engine. Merge both beforehand, by adding the products `B·A`, and evaluate.
+
+**How many adapters can one server handle?** Thousands registered, tens to a few hundred active at the same time. Slots and variety in the batch are the limits.
+
+**Is an adapter slower than a merged model?** Yes, by the surcharge from §5. In return, it shares its GPU with others.
+
+**Do adapters work across versions of a base model?** Technically often, if the shapes are equal. In quality usually not. Train again.
+
+**Which rank should I use?** 8 to 32 for style, format, and classification. 64 and more to learn extensive knowledge, where retrieval is often better. Raising the rank "to be on the safe side" costs all slots.
+
+**Do adapters influence speculative decoding with MTP layers?** MTP layers are part of the base model and see hidden states that the adapter has changed. For small changes, acceptance falls a little, and for a new language or domain a lot. Watch the acceptance rate per adapter (File 12 §11).
+
+**Do LoRA models need special evaluation?** The same as every new model, plus a check that general abilities have not suffered.
+
+**Can I serve LoRA with the drafter of the base model?** Technically often, with lower acceptance. For customers with high load, fine-tune the drafter as well.
+
+---
+
+## 19. Key Takeaways
+
+1. **One base, many adapters:** 0.2 to 2% additional memory per variant instead of 100%.
+2. **Two kernel launches per matrix for all adapters together** make mixed batches possible.
+3. **Raise `--max-loras`.** The default in vLLM is 1.
+4. **Slots cost KV memory,** and their size follows from the largest rank.
+5. **Adapters divide the prefix cache.** Shorten prompts, and route by adapter.
+6. **Merge the largest variants,** and share the rest.
+7. **Versions, validation, and access control** are more work than the engine configuration.
+8. **Each change of the base model invalidates all adapters.** Calculate this in before the first fine-tuning.
+
+---
+
+## 20. Source Pointers
+
+- LoRA (2106.09685), QLoRA (2305.14314), DoRA (2402.09353), rsLoRA (2312.03732), Punica (2310.18547), S-LoRA (2311.03285); *LoRA Without Regret*, Thinking Machines Lab, 2025.
+- vLLM: `docs/features/lora.md`, `vllm/config/lora.py`, `vllm/lora/`. SGLang: documentation page *LoRA Serving*, `python/sglang/srt/lora/`.
+- **In this database:** File 04 (scheduler), File 06 (quantization), File 07 §12 (gateway), File 10 (kernels), File 11 (benchmarks with many adapters), File 14 (multimodal), File 15 §10 (MLA).
