@@ -970,6 +970,8 @@ The gains are orders of magnitude from this database's examples and the cited so
 
 **Does MLA make GQA obsolete?** No. GQA is simpler, needs fewer operations in attention, and has excellent kernels. MLA pays for large models and long contexts.
 
+**Is disaggregation compatible with pipeline parallelism?** Yes, and on the prefill side it is an attractive combination: chunks of long prompts flow through the pipeline, and each stage sends the KV of its own layers directly to the decode server. Decode servers usually stay without PP, since it does not reduce latency per token (File 05 §7).
+
 **How long does it take for a paper's idea to arrive in vLLM or SGLang?** Often three to twelve months for popular ideas, and sometimes days if the authors contribute code themselves.
 
 **Should I implement a paper myself?** Only if the bottleneck analysis shows a large effect for you, and if you can maintain the code across engine releases every few weeks. Otherwise, wait or contribute it upstream.
