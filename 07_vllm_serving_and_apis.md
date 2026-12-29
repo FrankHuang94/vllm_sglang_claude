@@ -369,7 +369,6 @@ Some tokens produce no event. A token that ends in the middle of a UTF-8 charact
 
 **Clients see errors during deployments.** The old replica stopped accepting before the balancer noticed. Keep serving for some seconds after it reports "not ready" (File 19).
 
-
 ---
 
 ## 17. Key Takeaways

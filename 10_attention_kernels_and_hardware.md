@@ -130,8 +130,6 @@ S and P:           2 · 8,192² · 2 bytes         = 268 MB, each written and re
 
 97% of the traffic concerns intermediate results that nobody needs. This is the inefficiency that FlashAttention removed. At `n = 131,072`, `S` alone would need 34 GB per head, so the naive method is not merely slow but impossible.
 
----
-
 **A second kind of waste.** Even without `S` and `P`, separate kernels for score, mask, softmax, dropout, and product would each be launched, scheduled, and synchronized. For one decode token with a context of 1,000, the useful work lasts a few microseconds, comparable to the launch itself. Fusing the steps into one kernel is therefore worthwhile at both ends: for long sequences because of traffic, and for short ones because of overhead.
 
 ---
@@ -304,8 +302,6 @@ FlashAttention was written for training, where K and V are contiguous tensors. I
 
 **A historical note.** The original vLLM of 2023 contained its own CUDA kernel for this, with a special vector layout. It is described in many articles, and an earlier edition of this file described it as current. The file `attention_kernels.cu` has since been deleted. All backends now read the paged cache directly.
 
----
-
 ### 10.1 A decode kernel in pseudocode
 
 Putting the pieces together, a paged GQA decode kernel with split-K looks like this:
@@ -380,8 +376,6 @@ Three consequences for kernels:
 
 Prefill can choose. Either it expands the latent into ordinary K and V and uses a fast standard kernel, or it computes on the latent directly. Expanding costs an additional projection but fewer operations in attention, because `d` is 128 instead of 576. It pays when no long prefix is cached, since expanding a cached prefix of 50,000 tokens would have to be repeated in every request.
 
----
-
 ### 12.1 A case study: decoding from an FP8 latent cache
 
 DeepSeek published a detailed account of one kernel, and it shows how such work proceeds.
@@ -401,7 +395,7 @@ The conversion is *slower than the attention itself*. The hardware of that gener
 
 *The result.* From 250 to 410 TFLOPS on H800, without changing a single number of the output.
 
-The pattern is worth remembering: *estimate cycles per resource, find the unexpected limit, and look for work that is done twice.* An earlier generation would have had no means to share the result, and Blackwell has faster conversions. The best kernel for a task is therefore different on each generation.
+The pattern is worth remembering: *estimate cycles per resource, find the unexpected limit, and look for work that is done twice.* An earlier GPU generation would have had no means to share the result, and later ones have other conversion costs. The best kernel for a task is therefore different on each generation.
 
 ---
 
@@ -436,6 +430,7 @@ These kernels are recent. vLLM uses libraries such as FlashKDA and its own kerne
 *A comparison for one layer and one request.* A Gated DeltaNet layer with 32 heads reads and writes a 2.1 MB state per token: 4.2 MB of traffic. A full attention layer with 2 KV heads of 256 dimensions reads `2 · 2 · 256 · 2 = 2 KB` per cached token. The two are equal at about 2,000 tokens of context. Below that, the recurrent layer is the *more* expensive one. At 100,000 tokens, it is 50 times cheaper. Hybrid models pay off for long contexts, and the crossover can be computed on the back of an envelope.
 
 ---
+
 ## 15. Reading a Compressed KV Cache
 
 Quantized caches (File 13) shift work into the attention kernel.
@@ -469,7 +464,7 @@ In prefill with `B = 8,192`, it is limited by computation in every format. In de
 | Format | Kernel idea | Implementations |
 |---|---|---|
 | BF16 | Standard GEMM | cuBLAS through PyTorch |
-| FP8 weights and activations | Native FP8 matrix units, accumulation in FP32 | cuBLAS/oneDNN paths, CUTLASS, DeepGEMM |
+| FP8 weights and activations | Native FP8 matrix units, accumulation in FP32 | cuBLAS through PyTorch, CUTLASS, DeepGEMM |
 | NVFP4, MXFP4 weights and activations | Native FP4 units on Blackwell, one scale per 16 or 32 values | CUTLASS, TRTLLM-gen, DeepGEMM |
 | FP4 weights, FP8 activations | Mixed matrix instruction | DeepGEMM, CUTLASS |
 | INT4 weights, 16-bit activations | Decompress inside the kernel | Marlin, Humming |
@@ -483,7 +478,7 @@ In prefill with `B = 8,192`, it is limited by computation in every format. In de
 | MXFP4 | 32 values | 8-bit power of two (E8M0) | 4.25 |
 | NVFP4 | 16 values | FP8 (E4M3), plus one FP32 scale per tensor | 4.5 |
 
-*An example.* Sixteen weights with a maximum of 0.93. NVFP4 chooses the scale `0.93 / 6 = 0.155`. The weight 0.41 becomes `0.41 / 0.155 = 2.65`, rounded to 3, and is read back as 0.465. MXFP4 can only use powers of two. The smallest scale that covers 0.93 is `0.25`, and `0.41 / 0.25 = 1.64` becomes 1.5, read back as 0.375. In general, a scale restricted to powers of two wastes up to half of the range. The errors look frightening for a single weight and average out over thousands of terms, provided that the largest activations are treated with care (File 06 §8).
+*An example.* Sixteen weights with a maximum of 0.93. NVFP4 chooses the scale `0.93 / 6 = 0.155`. The weight 0.41 becomes `0.41 / 0.155 = 2.65`, rounded to 3, and is read back as 0.465. MXFP4 can only use powers of two. The smallest scale that covers 0.93 is `0.25`, and `0.41 / 0.25 = 1.64` becomes 1.5, read back as 0.375. In general, a scale restricted to powers of two wastes up to half of the range. The errors look frightening for a single weight and average out over thousands of terms, provided that the largest activations are treated with care (File 06 §5).
 
 **Block scales.** FP8 checkpoints of the DeepSeek type have one scale per block of 128 × 128 weights and per 128 activation values. The kernel multiplies partial products by the scales before accumulating them. DeepGEMM was written for this format and reaches 1,550 TFLOPS on H800.
 
@@ -555,8 +550,6 @@ SGLang writes such kernels by hand, model by model. Its kernel directory reads l
 
 The trade-off is maintenance. Every new architecture breaks some fusions, and performance is lost silently. *If a new model is slower than an older one of the same size, missing fusions are the first suspect.*
 
----
-
 **Launch overhead and gaps in numbers.** Suppose a layer has 12 kernels, of which 4 are large.
 
 | | 8 small kernels separate | Fused into the large ones |
@@ -584,7 +577,7 @@ The newest kernels overlap the *matrix product* with the reduction. As soon as t
 
 ## 20. Sampling Kernels
 
-Logits have `B · vocabulary` elements: 512 × 200,000 in FP32 are 410 MB, more than the KV reads of a layer. Operations on them are not free.
+Logits have `B · vocabulary` elements: 512 × 200,000 in FP32 are 410 MB, comparable to the KV reads of a layer. Operations on them are not free.
 
 - **Greedy:** a maximum per row. About 0.2 ms.
 - **Top-p and top-k:** a full sort of each row is expensive. Specialized kernels find a threshold by histogram or selection.
@@ -592,8 +585,6 @@ Logits have `B · vocabulary` elements: 512 × 200,000 in FP32 are 410 MB, more 
 - **Masks:** grammar bitmasks of 25 KB per row are expanded on the fly.
 
 For large models, this is 1% of the step. For a 1B model with a vocabulary of 200,000 entries, sampling and the LM head can take a third.
-
----
 
 **Under tensor parallelism,** each GPU holds the logits for a slice of the vocabulary. Collecting all slices on every GPU moves `B · vocabulary` values. For top-k sampling, it is enough that each GPU contributes its own best `k`: with `k = 50` and 4 GPUs, 200 instead of 200,000 values per row. Penalties and grammar masks must then be applied to the slices *before* the selection.
 
@@ -686,8 +677,6 @@ HIP is a dialect of CUDA C++, and most simple kernels compile after renaming. Ke
 
 Two years ago, AMD support meant "it runs". Today both projects test AMD GPUs in continuous integration, and AMD publishes competitive results for selected models. The remaining gap is *breadth*: a new architecture or a new fusion usually appears on NVIDIA first. Before you buy, test *your* model with *your* quantization and current software (File 16).
 
----
-
 ### 23.3 Accelerators without kernels
 
 Google's TPUs and AWS Trainium are programmed mainly through *compilers*. The model is a graph, and the compiler decides about tiling, fusion, and memory movement. Matrix units are larger (a systolic array instead of many small cores), and shapes must be known in advance. The paged attention of an inference engine is then expressed as gather operations on fixed-size arrays, with padding to a few sizes. Where the compiler does not generate good code, the vendors provide a second level: Pallas on TPU, and the Neuron Kernel Interface on Trainium, which resemble Triton in spirit. The reasoning of §3 and §9 remains valid there: intensity is a property of the *algorithm*, and only the ridge moves.
@@ -755,7 +744,7 @@ Times 80 layers: 22 ms, in agreement with the estimate of File 09. What does the
 
 - Attention takes more than half, and all of it is reading KV. A kernel with better arithmetic would change nothing.
 - Shorter contexts change the ranking. At 500 tokens per request, attention falls to 20 µs, and the MLP dominates.
-- For 32 requests instead of 256, attention falls to 20 µs as well, and everything else stays. The step takes 11 ms instead of 22, for one eighth of the throughput.
+- For 32 requests instead of 256, attention falls to 20 µs as well, and everything else stays. The step takes 11 ms instead of 22, but it serves one eighth of the users, so throughput falls to a quarter.
 - The small kernels are invisible here. In an 8B model on one B200, they would account for a quarter of the time.
 
 In matrix operations, 256 tokens on 214 million weights per GPU are `1.1 · 10¹¹` operations or 55 µs at 1,979 TFLOPS, slightly less than the 64 µs for reading the weights. At this batch size, the MLP stands exactly at its ridge.
@@ -792,8 +781,6 @@ Work from the outside in.
 
 **GPU utilization in `nvidia-smi` is not such a finding.** It reports the share of time in which *some* kernel was running. A kernel that uses 3% of the hardware counts as 100%.
 
----
-
 ### 27.1 An example of a diagnosis
 
 *(The figures are illustrative.)* A new 30B MoE model decodes at 41 ms per step on one H100, although a similar older model needs 24 ms.
@@ -826,8 +813,6 @@ The case is typical: no single error, but three missing specializations. It also
 - **Formats need kernels.** Rubin's 35 PFLOPS per GPU are FP4 dense performance. A model that you may only run in BF16 sees 4.
 - **Architectures need kernels.** For a new model with a new attention type, ask which backend exists on your hardware *today*. A Triton fallback can be two to three times slower than the published numbers.
 - **Consumer GPUs** have the same instruction set as data-center GPUs of their generation, but smaller caches and memory. Some precompiled kernels exclude them.
-
----
 
 ### 29.1 Which kernels does a model need?
 
@@ -868,7 +853,7 @@ A typical path takes months: a paper or blog post, a library release, integratio
 
 ## 31. Frequently Asked Questions
 
-**Should I learn CUDA for this field?** To operate engines, no. To judge claims, learn the roofline and read one Triton kernel. To write kernels for current hardware, start with CuTe DSL or DeepGEMM, whose code is comparatively compact.
+**Should I learn CUDA for this field?** To operate engines, no. It helps to be able to read a trace, and for that, no programming is needed. To judge claims, learn the roofline and read one Triton kernel. To write kernels for current hardware, start with CuTe DSL or DeepGEMM, whose code is comparatively compact.
 
 **What is the difference between a kernel's page size and the cache's block size?** The page is the unit that the kernel reads contiguously. The block is the unit that the cache manager allocates and hashes. The block must be a multiple of the page. Larger blocks do not harm the kernel, but they reduce the granularity of prefix caching.
 
@@ -894,8 +879,9 @@ A typical path takes months: a paper or blog post, a library release, integratio
 
 **What should I read first in a kernel's source code?** The loop structure and the shapes of the buffers. How large is a tile? How many buffers does the pipeline have? Who fills them, and who signals? These four answers describe the design. The remaining hundreds of lines are layout conversions, boundary cases, and instruction details. FlashMLA and DeepGEMM are good starting points because they contain few template layers, and the tutorials of Triton explain attention from scratch.
 
-**Do kernels differ in quality of results?** They should not. All serious backends compute exact attention, and differences are caused by rounding. Two exceptions are intentional: quantized caches, and lossy features such as sparse selection with a smaller budget than the model was trained for. Both must be switched on explicitly. If a kernel changes results without such an option, treat it as a bug.
+**Which numbers from this file should I remember?** The ridge of current GPUs, about 280 to 300 FLOP per byte. The intensity of GQA decode attention, about 8. The share of peak that good prefill kernels reach, 70 to 75%. The cost of launching a kernel without a graph, 5 to 10 µs, and the length of the shortest useful kernel, 1 to 2 µs. The size of a matrix tile, 64 or 128 rows. With these, you can estimate most situations before you open a profiler, and you will recognize a measurement that cannot be right.
 
+**Do kernels differ in quality of results?** They should not. All serious backends compute exact attention, and differences are caused by rounding. Two exceptions are intentional: quantized caches, and lossy features such as sparse selection with a smaller budget than the model was trained for. Both must be switched on explicitly. If a kernel changes results without such an option, treat it as a bug.
 
 ---
 

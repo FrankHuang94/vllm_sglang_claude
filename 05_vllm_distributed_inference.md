@@ -345,8 +345,6 @@ By default there is one API server process per DP rank. At high request rates, t
 
 `--max-num-seqs` applies to each rank. The queue limits `--max-num-queued-reqs` and `--max-num-queued-tokens` apply to the *whole server*. With DP=4 and `--max-num-seqs 256`, a queue limit of 256 would keep three quarters of the capacity idle.
 
----
-
 ### 8.4 The price of splitting the pool
 
 Several small replicas behave worse than one large one with the same total capacity, for a statistical reason. Random arrivals produce short bursts. In one large pool, a burst is absorbed by slack elsewhere in the same pool. With separate ranks, one can be full while its neighbor is idle, unless the balancer reacts instantly.
@@ -908,8 +906,6 @@ The distinction that matters: Ulysses and Ring Attention were made for *training
 
 When debugging, reduce the problem: one node, then `--enforce-eager`, then a small model of the same architecture, then dummy weights (`--load-format dummy`). If the small case works, add one factor at a time.
 
----
-
 **A worked diagnosis (illustrative numbers).** A team moves a MoE model from one 8-GPU node to two and expects twice the throughput. It gets 1.1×. They proceed as follows.
 
 1. *Is it the network path?* `NCCL_DEBUG=INFO` shows `NET/IB` with GPUDirect. The path is fine.
@@ -987,7 +983,6 @@ SGLang was first with a public reproduction of DeepSeek-scale EP, and its recipe
 **What does a tensor-parallel group do when one GPU is slightly slower?** It runs at the speed of the slowest. Thermal throttling of one GPU slows the whole group. Monitor clocks per GPU, not only averages.
 
 **How do I verify that NVLink is really used?** `nvidia-smi topo -m` shows the connection between each pair of GPUs, and `nvidia-smi nvlink --status` the state of each link. Then measure: an all-reduce of 1 GB between two GPUs should come close to the link's bandwidth. If the result is 20 to 50 GB/s, traffic runs over PCIe, often because a container lacks shared memory or a virtualization layer hides the links. This check takes five minutes and belongs into the acceptance test of every new node, together with a bandwidth test of each network card. A single slow link among 72 GPUs slows down every step of the whole deployment, and nothing in the engine's own metrics points to it directly.
-
 
 ---
 

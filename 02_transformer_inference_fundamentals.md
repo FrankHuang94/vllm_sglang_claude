@@ -583,8 +583,6 @@ The roofline summary of this file's components still applies:
 
 ---
 
----
-
 ## 13. Normalization Layers (RMSNorm, LayerNorm) for Inference
 
 Normalization is easy to overlook because it has few parameters and few FLOPs, but it is a **bandwidth-bound** operation that runs twice per transformer block (pre-attention and pre-FFN, plus a final norm), and it is a prime fusion target. Getting it wrong — numerically or in placement — corrupts the whole forward pass.
@@ -811,8 +809,6 @@ Reading a frontier model's design is now largely reading decisions about how it 
 
 ---
 
----
-
 ## 23. Reference: Quick Cost Formulas
 
 A consolidated cheat sheet for back-of-envelope inference reasoning:
@@ -936,11 +932,15 @@ Section 2.3 gave the math of grouped-query attention; the kernel realization has
 
 **Strategy 2 — Grouped attention kernel.** The efficient implementation, used by FlashInfer and by FA-2 and later, keeps `G` KV heads and has each *group* of `h/G` query heads attend to its single shared KV head, reading that KV head from HBM **once** and reusing it across the group's queries in SMEM. This preserves both the memory saving (cache stores `G` heads) *and* the bandwidth saving (each KV head read once per step, not `h/G` times). For LLaMA-3 70B with 64 query heads and 8 KV heads, each KV head serves 8 query heads; the grouped kernel reads `8` KV heads' worth of cache per layer per step instead of `64`, which is the entire point of GQA and only realized if the kernel is GQA-aware. This is why "which attention backend" (File 10) matters for GQA models specifically: a non-GQA-aware backend silently throws away the bandwidth win even though the cache is small.
 
+---
+
 ## 29. Appendix B: Attention Sinks and the Softmax Denominator
 
 A subtle empirical phenomenon with real engineering consequences: in trained transformers, the **first few tokens** of a sequence receive a disproportionate share of attention from later tokens, regardless of their semantic content. This "attention sink" arises because softmax forces the attention weights to sum to 1 — the model needs somewhere to "dump" attention mass when no past token is strongly relevant, and it learns to park that mass on the first tokens (often the BOS token). 
 
 The engineering payoff (Xiao et al., StreamingLLM, arXiv 2309.17453; File 13): if you want to stream generation over an unbounded sequence with a *bounded* KV cache, you cannot simply keep a sliding window of the most recent `W` tokens — dropping the attention-sink tokens destroys quality, because the model's attention distribution collapses without its accustomed sink. The fix is to **retain the first few tokens (the sinks) plus a recent window**: KV cache = `{sink tokens} ∪ {recent W tokens}`. This enables fixed-memory streaming at arbitrary length with modest quality loss. It never became a mainline serving feature in vLLM or SGLang; models that need bounded memory are now trained with sliding-window or recurrent layers instead. Related: some architectures give the model an explicit place to put unused mass. gpt-oss adds a learned bias to the softmax denominator, which kernels must implement exactly.
+
+---
 
 ## 30. Appendix C: Prefill Attention vs Decode Attention in the Kernel
 
@@ -951,9 +951,13 @@ The two phases use *different kernel code paths* even for the same model, becaus
 
 A serving step that mixes prefill and decode sequences (continuous batching, File 04) either runs two kernels (one per phase) or a unified varlen kernel that handles both via the `cu_seqlens`/`indptr` index, with query-length 1 for decode rows and query-length `n` for prefill rows. vLLM's scheduler mixes the two freely and uses unified varlen kernels. SGLang by default runs prefill and decode as separate batches, so it can pick a different backend for each (`--prefill-attention-backend`, `--decode-attention-backend`).
 
+---
+
 ## 31. Appendix D: Cross-Attention and Encoder-Decoder Notes
 
 Decoder-only models (the focus of this database) use only self-attention. Encoder-decoder models (T5, Whisper, some multimodal stacks; File 14) additionally use **cross-attention**, where decoder queries attend to *encoder* keys/values. For inference this means an additional, *static* KV cache: the encoder output is computed once and its K/V are cached for the entire decode, never growing. This is actually friendlier than self-attention's growing cache — the cross-attention KV is fixed-size — but it adds a second attention per layer and a separate cache to manage. Whisper-style audio models and Idefics-style cross-attention VLMs exercise this path; vLLM and SGLang support it for the relevant model families, treating the encoder KV as a read-only cache distinct from the autoregressive self-attention cache. The vast majority of production LLM serving, however, is decoder-only self-attention, which is why the rest of this database concentrates there.
+
+---
 
 ## 32. Appendix E: Foundational Papers Referenced
 
@@ -977,6 +981,8 @@ For the inference engineer who wants primary sources, the architecture lineage i
 - *KIVI* (arXiv 2402.02750) — 2-bit KV cache.
 - *XGrammar* (arXiv 2411.15100) — constrained decoding.
 - *Efficient Streaming Language Models with Attention Sinks* — Xiao et al., arXiv 2309.17453.
+
+---
 
 ## 33. Appendix F: Inference-Engineer FAQ
 

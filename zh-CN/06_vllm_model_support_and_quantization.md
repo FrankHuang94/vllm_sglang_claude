@@ -344,7 +344,6 @@ vllm serve <model> --speculative-config '{"method": "eagle3", "model": "<draft>"
 
 **轻信下载内容。** 请在部署文件中记录 checkpoint 的修订哈希。仓库会变化，被悄悄更新的模板或量化配置很难追查。
 
-
 ---
 
 ## 17. 一次前向计算的走查

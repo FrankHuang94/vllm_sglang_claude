@@ -114,6 +114,4 @@ Five throughlines unify the database:
 
 The durable lesson (File 15 §39): the specific techniques and tools churn, but these principles endure — and the engineer who holds them can master each new technique, tune any deployment, and follow the field's relentless advance.
 
----
-
 *This database covers vLLM and SGLang as of the 2024–2026 state of the art. The field moves fast; the principles endure. Built for AI inference engineers — from the roofline physics to the cost structure, the full discipline of LLM inference engineering.*

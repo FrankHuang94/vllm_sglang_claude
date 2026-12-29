@@ -565,8 +565,6 @@ The model calls the attention backend with Q, K, V, and the `ForwardBatch`. The 
 
 If you specify nothing, SGLang selects by hardware and model and resolves conflicts, for example with FP8 KV, speculative trees, or determinism. **Start with the default, and measure before you change it.** The kernels themselves are the subject of File 10.
 
----
-
 ### 15.3 What a page table costs and saves
 
 A detail explains why page size and backend are linked (File 08 §9). A kernel that works on arbitrary slots reads an index for each token: for 200 requests with 10,000 tokens each, that is 2 million indices or 8 MB per layer. This is little compared with the 4 GB of KV that the layer reads. The larger cost is the irregular access: K vectors of neighbouring tokens may lie anywhere, so hardware prefetching and wide loads are of no use. With pages of 64 tokens, the kernel reads one index per page and then 64 consecutive vectors at full speed. The precompiled Blackwell kernels rely on this and refuse other layouts.
@@ -681,6 +679,7 @@ After a step, the scheduler sends the new token IDs of all requests in one messa
 At 1,000 streams with 60 tokens per second each, the detokenizer handles 60,000 tokens per second, close to the limit of one Python process. `--detokenizer-worker-num`, a larger `--stream-interval`, and the Rust server are the remedies. The symptom is typical: GPU metrics are fine, but clients see tokens in clumps.
 
 ---
+
 ## 21. Loading Weights
 
 A 700 GB checkpoint read from network storage at 2 GB/s takes six minutes, and a server that takes six minutes to start cannot follow the load. `--load-format` offers alternatives:
@@ -1051,7 +1050,7 @@ In performance, the two have been close for years. Which one is ahead depends on
 
 ## 38. Frequently Asked Questions
 
-**Why does an idle server use 100% of a CPU core?** The scheduler loop polls, which gives the lowest latency. Use `--sleep-on-idle` if this bothers you.
+**Why does an idle server use 100% of a CPU core?** The scheduler loop polls, which gives the lowest latency. Use `--sleep-on-idle` if this bothers you, for example on shared development machines.
 
 **How many CPU cores do I need?** One fast core per GPU for the schedulers, plus tokenizers, detokenizer, and threads for grammars and storage. Eight per GPU are comfortable. Clock speed matters more than the number of cores. In Kubernetes, avoid CPU limits that cause throttling, which looks like random latency spikes.
 
@@ -1070,7 +1069,6 @@ In performance, the two have been close for years. Which one is ahead depends on
 **Why is my token usage high although nobody is using the server?** Sessions, or a leak (§34).
 
 **Why do SGLang's own benchmark numbers differ from mine?** Published figures usually come from a warm server, a synthetic length distribution, a high fixed concurrency, `ignore_eos`, and carefully chosen flags. Your traffic has bursts, mixed lengths, and cold prefixes. A difference by a factor of two is normal and does not indicate an error. First reproduce the published setting on your hardware. If that succeeds, change one condition at a time towards your own workload, and you will see which one costs how much. This gives you a list of possible improvements in order of importance, and it is more useful than any single number. File 11 describes the method in detail.
-
 
 ---
 

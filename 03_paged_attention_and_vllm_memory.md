@@ -170,8 +170,6 @@ The layout matters outside the kernel. If the block index is outermost, copying 
 
 Block-table lookups happen once per block per head, and a 64-token block of K and V for one head at 128 dimensions is 32 KB, much larger than any DRAM burst. Reads inside a block coalesce fully. The remaining costs are partial last blocks and the block table itself: at 128K tokens, a sequence needs 2,048 entries at `B = 64` instead of 8,192 at `B = 16`. This is one reason the default grew. File 10 covers kernel selection.
 
----
-
 ### 3.5 Getting the block table to the GPU
 
 Rebuilding every block table each step would be wasteful, since a decode step changes almost nothing. In Model Runner V2 the block tables live **on the GPU**, in a fixed array with one row per active request (`vllm/v1/worker/gpu/block_table.py`). The life of an update is:
@@ -978,7 +976,6 @@ When a deployment runs out of KV memory, work through these in order. Each is ch
 8. **Add GPUs**, by more replicas if the model fits comfortably, or a wider TP or EP layout if weights take most of the memory.
 
 **A drill for the on-call engineer.** Once per quarter, fill a test server until preemptions begin, and practise the checklist above on it. People who have seen the metrics of a full cache in calm conditions recognize them at three in the morning. Note the values at which latency began to suffer. They are the best basis for alert thresholds, and better than any general recommendation, because they contain your model, your lengths, and your hardware.
-
 
 ---
 

@@ -965,7 +965,6 @@ Engine work absorbed the first three completely and exposes the disaggregation l
 
 **How do I test a scheduler setting without production traffic?** Record arrival times, prompt lengths, output lengths, and prefix hashes for a day, without any content. Replay them against a test server at the original speed and at 1.5 times the speed. Compare the tail latencies and not the averages. Most scheduler settings change nothing at low load, and their value shows only near saturation, so a test at half load will wrongly suggest that all of them are equal.
 
-
 ---
 
 ## 40. Key Takeaways

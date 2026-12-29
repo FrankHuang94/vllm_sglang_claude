@@ -342,7 +342,6 @@ Parallel layers are wrapped so that they add `B(Ax)` for each token's adapter. A
 
 **Trusting a download.** Record the checkpoint's revision hash in your deployment files. Repositories change, and a silently updated template or quantization config is hard to trace.
 
-
 ---
 
 ## 17. A Worked Forward Pass

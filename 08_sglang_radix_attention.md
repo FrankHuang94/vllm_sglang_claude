@@ -910,8 +910,6 @@ Enable the endpoint with `--enable-metrics`. The hit rate of one worker says lit
 6. **Then consider policies.** `lpm` for batch jobs with heavy sharing, `uniboost` for mixed prompt sizes, session caching for agents with long tool calls, `tlru` for strict tail targets.
 7. **For hybrid models,** watch both pools, and consider unified memory.
 
----
-
 ### 37.1 A tuning session (illustrative)
 
 A team serves a coding agent on two 8-GPU servers with a 70B model, two workers per server. The P95 of TTFT is 6 seconds, and the target is 2.
@@ -990,7 +988,6 @@ Prefill work fell from 59% of all prompt tokens to 9%, a factor of more than six
 **Which is better for agents, SGLang or vLLM?** Both cache well. SGLang has more policies for sessions and tail latency and an integrated storage hierarchy. vLLM has a wider choice of connectors and a simpler core. Test with recorded agent traffic, *including the pauses between turns*, because those decide which content survives.
 
 **Does a cache hit change the answer?** Mathematically no, since the KV of the prefix is the same. In practice, tiny rounding differences are possible, because the remaining tokens are computed in a batch of a different shape (File 10 §24). If answers differ in *meaning* between hit and miss, something is wrong: a missing salt or adapter key, a stale cache after a weight update, or damaged data in external storage. Disable the levels one after the other to find the culprit.
-
 
 ---
 

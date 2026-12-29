@@ -171,8 +171,6 @@ Releases now arrive about every two weeks. The design priorities are broad model
 
 ---
 
----
-
 ## 6. SGLang: Origin and Significance
 
 **SGLang** ("Structured Generation Language") came out of UC Berkeley, Stanford, and LMSYS in late 2023, led by Lianmin Zheng, Liangsheng Yin, Ying Sheng, and collaborators. The system paper is *"SGLang: Efficient Execution of Structured Language Model Programs"* (arXiv 2312.07104, NeurIPS 2024). Its signature innovation is **RadixAttention** (File 08): automatic KV reuse across requests through a radix tree keyed on token sequences, with cache-aware scheduling on top. The paper also introduced a frontend language (`gen`, `select`, `fork`, `join`) for multi-call LLM programs. The language still ships, but almost all production use today goes through the OpenAI-compatible server, and the runtime (SRT) is what the project is known for.
@@ -180,8 +178,6 @@ Releases now arrive about every two weeks. The design priorities are broad model
 SGLang tends to ship systems work for the newest large models early: the zero-overhead (overlap) scheduler in late 2024, large-scale expert parallelism for DeepSeek in May 2025, hierarchical KV caching (HiCache), and unified memory for hybrid-attention models. Version **1.0.0** shipped on 1 December 2026. The 1.0 README describes an engine for language, vision-language, *and* diffusion models, "optimized for agentic workloads, large-scale serving, and RL rollouts".
 
 The project is hosted by **LMSYS**, a non-profit, under Apache 2.0. Its commercial counterpart is **RadixArk**, founded by Ying Sheng and Banghua Zhu, which announced a $100 million seed round in May 2026.
-
----
 
 ---
 
@@ -202,8 +198,6 @@ A useful taxonomy: **server-class engines** (vLLM, SGLang, TensorRT-LLM, LMDeplo
 
 ---
 
----
-
 ## 8. Market Context: Why Inference Efficiency Is the Whole Game
 
 - **Inference dominates lifetime compute cost for a successful model.** A model is trained once and served continuously. Commonly quoted industry estimates put inference at 80–90% of lifetime compute for production models; treat that as an order-of-magnitude figure, since operators rarely publish the split. The implication holds regardless: a 20% throughput gain in the engine is close to a 20% cut in the largest cost line.
@@ -211,8 +205,6 @@ A useful taxonomy: **server-class engines** (vLLM, SGLang, TensorRT-LLM, LMDeplo
 - **Prices fall, but not because GPUs got cheap.** Rental indices in December 2026 put an H100 at roughly $2.7–3.2 per hour, H200 at about $5, B200 at about $8.5, and B300 above $10. Cost per token keeps dropping mainly because of better software, sparser models, lower precision, and more throughput per GPU.
 - **The provider market** builds on these engines. Together AI, Fireworks AI, Baseten, Modal, and many others serve open-weight models on vLLM, SGLang, or derived stacks. Groq and Cerebras compete with specialized hardware; NVIDIA licensed Groq's technology in December 2025 and now sells it as Groq 3 LPX.
 - **For anyone building on open-weight models, the engine is the cost structure.** File 20 works through the economics.
-
----
 
 ---
 
@@ -241,8 +233,6 @@ Read the roofline section (§2) and the KV cache section (§4) of this file unti
 - **2026.** Asynchronous scheduling becomes the default in both engines. KV caches span GPU, host, and shared storage as a matter of course. Block-parallel drafters such as DFlash join EAGLE-3 and MTP for speculative decoding. FP4 formats (NVFP4, MXFP4) move from weights into the KV cache. Models add conditional memory (Engram tables) that engines must place and prefetch. Vera Rubin, MI455X, and TPU 8i reach the market, and both engine teams found companies.
 
 The throughline: each advance (a) reduces bytes moved, (b) increases the achievable batch at fixed memory, or (c) reorganizes *when* and *where* work happens so the hardware stays in its efficient regime. The roofline (§2) frames all three.
-
----
 
 ---
 
