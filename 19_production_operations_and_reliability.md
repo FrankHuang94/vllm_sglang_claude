@@ -1,207 +1,465 @@
-# Production Operations — Reliability, Observability, and Cost Optimization
+# Production Operations: Starting, Scaling, Releasing, and Repairing LLM Services
 
-> **Standard reference file.** Running LLM inference in production requires operational discipline beyond the engine: graceful shutdown, health checks, autoscaling, multi-model serving, chaos engineering, versioning, observability, and cost optimization. This file covers the SRE/ops side of LLM serving. Prerequisites: File 07 (serving/APIs), File 11 (tuning, capacity planning), File 05 §22 (fault tolerance).
-
----
-
-## 1. Graceful Shutdown and Request Draining
-
-LLM requests are long-lived (a generation can take seconds to minutes), so shutting down a replica must not kill in-flight requests:
-
-- **SIGTERM handler:** on receiving a termination signal, the engine stops accepting new requests (returns 503) and **drains** in-flight requests — lets them finish generating before terminating. A `max_drain_time` bounds the wait (e.g. 30–120 s, matching the max output-length SLO).
-- **Kubernetes `preStop` hook:** a hook (often a sleep) gives the load balancer time to stop routing new requests to the draining pod before the engine shuts down — avoiding routing requests to a terminating replica.
-- **Why it matters:** killing a replica mid-generation loses all its in-flight requests (no checkpointing for inference, File 05 §22) — a bad user experience (dropped responses). Graceful draining ensures in-flight requests complete. The drain time trades shutdown speed for request completion — long enough to finish typical generations, bounded to avoid indefinite waits.
-
-Graceful shutdown is essential for rolling updates (§5) and autoscaling down (§3) — both terminate replicas, and both must drain to avoid dropping requests. The combination (stop accepting + drain + bounded wait + LB de-registration) is the standard pattern.
+> **Audience & scope:** Engineers who are on call for an LLM service. This file covers health checks, quick starts, clean shutdowns, autoscaling, overload, timeouts, service levels, observability, rollouts, hardware failures, tests, security operations, and a runbook. Performance tuning is the subject of File 11.
+>
+> **Checked against:** vLLM 0.36.0 and SGLang 1.0.1 documentation and source (endpoints, options, metric names). Autoscaling figures come from a small simulation described in §4. Last revised 2026-12-29.
 
 ---
 
-## 2. Health Checks and Readiness
+## 1. What Is Different About LLM Servers
 
-Kubernetes (and load balancers) use health probes to route traffic only to healthy replicas:
+An LLM server looks like any other HTTP service, and habits from web operations lead astray in five places:
 
-- **`/health` endpoint:** returns 200 when the engine is loaded and ready, non-200 otherwise. The load balancer routes only to healthy replicas, routing around unhealthy ones (File 05 §22).
-- **Readiness probe** (`/health`): is the replica ready to serve? Returns ready only after model load + KV profiling + CUDA graph capture + warmup (File 07 §19) — minutes for large models.
-- **Liveness probe** (`/health`, longer period): is the replica alive (not hung)? A failed liveness probe restarts the replica.
-- **Startup probe:** for slow-loading models (70B takes 2–5 min, File 07 §19), a startup probe with a generous timeout prevents the liveness probe from killing a still-loading replica. The startup probe gates the others until startup completes.
+| Web service | LLM server | Consequence |
+|---|---|---|
+| Starts in seconds | Starts in 2 to 15 minutes | Scaling must look ahead (§4) |
+| Requests last milliseconds | Seconds to minutes | Draining takes long (§3) |
+| CPU usage shows load | GPU usage is always near 100% | Other signals are needed (§4) |
+| All requests cost about the same | Differences of a factor of 1,000 | Count tokens, not requests |
+| Degrades gradually | Falls off a cliff (File 11 §7) | Reject early (§5) |
 
-The readiness delay (model_load + warmup, minutes) is the key operational fact (File 07 §19): a replica isn't ready for minutes after starting, which shapes autoscaling (§3 — must be proactive). The probes (startup → readiness → liveness) handle the slow-start, ready-detection, and hang-detection respectively, ensuring traffic goes only to ready, alive replicas.
-
----
-
-## 3. Autoscaling
-
-Scaling replicas to match load (File 11 §10):
-
-- **Horizontal Pod Autoscaler (HPA):** scale on GPU utilization or a custom metric.
-- **KEDA (Kubernetes Event-Driven Autoscaler):** scale on queue depth (`num_requests_waiting` via Prometheus) — a better signal for LLM serving (queue depth leads saturation, File 04 §18).
-- **The cold-start challenge:** model load + warmup is minutes (§2, File 07 §19), so a replica added at saturation isn't ready for minutes — by which time the spike may have caused SLO violations. So autoscaling must be **proactive**: scale on *leading* indicators (rising queue depth before saturation), maintain warm headroom, or pre-warm replicas. Reactive scaling (scale at saturation) is too late for the multi-minute cold start.
-- **Scale-down:** drain (§1) before terminating; scale down gradually to avoid thrashing (scaling up again immediately).
-
-The cold-start lag (minutes) fundamentally shapes LLM autoscaling vs stateless web services (milliseconds start). The strategy: scale proactively (leading indicators, headroom, pre-warming) to have ready capacity before the spike, since you can't add capacity instantly. Capacity planning (File 11 §10.3) sizes for peak with margin precisely because of this — you operate with headroom because you can't scale on demand. KEDA on queue depth (a leading indicator) plus a warm pool is the common pattern.
+In addition, there is a sixth, often forgotten point: *an LLM server can be perfectly healthy and give wrong answers.* A wrong chat template, a faulty kernel, or a damaged weight file produces HTTP 200. Quality needs monitoring of its own (§8.4).
 
 ---
 
-## 4. Cost Optimization
+## 2. Health Checks and Quick Starts
 
-The operational cost goal: minimize $/token (File 11 §16) while meeting SLOs:
+### 2.1 Three probes
 
-- **GPU utilization target 70–85%** (File 11 §29): higher → SLO violations (near the cliff); lower → wasted cost (under-utilized). The band maximizing goodput per dollar.
-- **The cost levers** (File 11 §16): quantization (1.5–2× throughput, ~30–50% cost), speculative decoding (~2× decode for decode-bound, File 12), batching (maximize utilization), prefix caching (sharing workloads), right-sized parallelism (File 05 §16), disaggregation + heterogeneous hardware (2–3× at scale, File 15 §3).
-- **$/1M tokens** as the metric (File 11 §16.1): `(GPU_cost × num_GPUs) / (throughput × time)`. Commercial APIs mark up 5–15× over this compute cost (File 20 §economics).
-- **Multi-model packing** (§6): serve multiple models on shared GPUs to raise utilization.
-- **Spot/preemptible instances:** cheaper GPUs that can be reclaimed — usable for fault-tolerant, interruptible workloads (with checkpointing/draining), risky for latency-critical.
+| Probe | Question | On failure |
+|---|---|---|
+| **Startup** | Has it finished starting? | Wait, up to a long limit |
+| **Readiness** | Should it receive traffic? | Take it out of the load balancer |
+| **Liveness** | Is it beyond help? | Restart the container |
 
-Cost optimization is the continuous campaign (File 11 §38): stack the applicable levers (quantization, speculation, prefix caching, right-sized parallelism, disaggregation), operate at 70–85% utilization, validate by $/token, and monitor. The operational side: monitor utilization and $/token, alert on inefficiency (low utilization = wasted cost; near-cliff = SLO risk), and continuously tune as models/traffic evolve. Cost is the bottom line (File 20 §economics), and the ops discipline keeps the deployment at its cost-optimal operating point.
+The endpoints:
+
+| | vLLM | SGLang |
+|---|---|---|
+| Processes alive | `/health` | `/health` (generates one token by default when idle) |
+| Really generates tokens | `/health_generate` | `/health_generate` |
+| Ready for new requests | – | `/ready` |
+
+The first line has a trap. In vLLM, `/health` only says that the processes live. A GPU stuck in a collective operation would go unnoticed. `/health_generate` runs a real step on an idle engine and costs nothing on a busy one. Use it for *readiness*, and `/health` for *liveness*. In SGLang, `/health` also generates a token unless `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0` is set, so give its liveness probe generous limits.
+
+```yaml
+startupProbe:
+  httpGet: {path: /health, port: 8000}
+  periodSeconds: 10
+  failureThreshold: 120          # up to 20 minutes
+readinessProbe:
+  httpGet: {path: "/health_generate?timeout_s=20", port: 8000}
+  periodSeconds: 10
+  timeoutSeconds: 30             # greater than timeout_s
+  failureThreshold: 3
+livenessProbe:
+  httpGet: {path: /health, port: 8000}
+  periodSeconds: 20
+  timeoutSeconds: 10
+  failureThreshold: 6
+```
+
+**Common errors.** The probe's default timeout of one second is too short. A liveness probe that is too strict restarts a server that is merely busy, moves its load to the others, and causes them to be restarted as well. This is a classic chain reaction. And without a startup probe, Kubernetes kills the container during loading. The log then shows `KeyboardInterrupt: terminated`.
+
+### 2.2 Where the time goes
+
+A typical start of a 70B model on 4 GPUs (illustrative):
+
+| Phase | Cold | Prepared | How |
+|---|---|---|---|
+| Schedule pod, provide node | 0–600 s | 0 s | Reserve of warm nodes |
+| Pull a 15 GB image | 120 s | 0 s | Image preloaded on the nodes |
+| Load 70 GB of weights | 140 s | 5–10 s | Local NVMe, streaming, or a neighbour |
+| `torch.compile`, Triton, autotuning | 120 s | 15 s | Persistent cache |
+| Memory profiling, CUDA graphs | 45 s | 10–30 s | Fewer graph sizes, saved graphs |
+| Warm-up requests | 10 s | 10 s | |
+| **Sum** | **7 min and more** | **about 1 min** | |
+
+**Weights.** The options, from simple to fast: network file system; copy on the node's NVMe; parallel streaming from object storage (`--load-format runai_streamer`); fast Safetensors loaders; and *from a neighbour*. A running replica has the weights in its GPUs, and the RDMA network delivers them at 50 GB/s per GPU. SGLang calls this R-Fork (`--load-format remote_instance`), and vLLM offers it as peer weight loading (`--load-format modelexpress`). For models of a terabyte, this is the difference between twenty minutes and twenty seconds.
+
+**Compiled kernels.** Mount a persistent volume for `VLLM_CACHE_ROOT` (default `~/.cache/vllm`), and for the caches of Triton and FlashInfer. The cache is valid only for the same versions, model, and settings. Best of all, fill it in the build pipeline: start the image once on a GPU, and store the result. Protect the directory, because whoever writes to it can execute code in the server.
+
+**CUDA graphs.** SGLang can save captured graphs and load them at the next start (`--cuda-graph-persistence`). In both engines, a shorter list of batch sizes saves time.
+
+**Sleeping instead of stopping.** vLLM's sleep mode releases GPU memory but keeps the process, compiled code, and, at level 1, the weights in host memory. Waking takes seconds. It is suitable for several models that take turns on the same GPUs.
 
 ---
 
-## 5. Versioning and Rollout
+## 3. Clean Shutdown
 
-Updating models or engine versions safely (File 11 §19):
+Pods are terminated all the time: updates, scaling, maintenance. If you do nothing, each termination breaks dozens of streams, because vLLM's grace period is *zero* by default.
 
-- **Shadow mode:** send the same requests to the old and new versions, compare outputs (correctness, e.g. after a quantization or model change) and latency — without affecting users. Catches regressions before exposure.
-- **Canary deployment:** route a small fraction (5%) of traffic to the new version, monitor latency/error rates, roll forward only if metrics hold. Catches regressions on real traffic at limited blast radius.
-- **Blue-green deployment:** run the new version alongside the old, switch traffic atomically (zero-downtime model updates), keep the old for fast rollback.
-- **Rolling updates:** update replicas one at a time (drain each, §1, then update), keeping the rest serving — zero downtime, gradual rollout.
-- **Compatibility:** vLLM/SGLang APIs are backward-compatible within minor versions; breaking changes in major versions — pin versions and test upgrades (engine upgrades can change performance, File 11 §19).
+**The right order:**
 
-The discipline: every change (model, engine version, config, quantization) is validated (shadow/canary), rolled out gradually (canary → full, or rolling), with fast rollback (blue-green) — minimizing the risk of a regression reaching all users. This is standard SRE practice applied to LLM serving, with the LLM-specific wrinkles (long requests need draining for rolling updates; quality validation for model/quantization changes, File 06 §12; performance validation for engine upgrades, File 11 §19).
+```
+t = 0       Kubernetes marks the pod as "terminating" and, AT THE SAME TIME,
+            informs the load balancer and runs the preStop hook.
+0–15 s      The pod continues to serve normally. The balancer needs a few
+            seconds until no new requests arrive.
+15 s        SIGTERM. The server accepts nothing new and finishes what is running.
+15–135 s    Streams end one after another.
+135 s       Remaining requests are aborted. The process ends.
+150 s       Kubernetes kills whatever is still alive.
+```
+
+```yaml
+spec:
+  terminationGracePeriodSeconds: 150
+  containers:
+  - name: engine
+    args: ["serve", "MODEL", "--shutdown-timeout", "120"]
+    lifecycle:
+      preStop:
+        exec: {command: ["sleep", "15"]}
+```
+
+The condition is `preStop + shutdown-timeout < terminationGracePeriodSeconds`.
+
+**How long?** Take the 99th percentile of the request duration. In chat, 60 to 120 seconds suffice. Reasoning models can take ten minutes. Then it is better not to wait: the router repeats interrupted requests on another replica, with the tokens generated so far appended to the prompt. The user sees a pause and no error.
+
+**At rollouts,** the numbers add up: 20 replicas, one by one, two minutes for draining and seven for starting, make three hours. Use several at a time (`maxSurge`, `maxUnavailable`), and shorten the start.
+
+**Host and storage caches** should survive restarts, or each update will be followed by a wave of poor TTFT.
 
 ---
 
-## 6. Multi-Model Serving
+## 4. Autoscaling
 
-Serving multiple models on shared infrastructure:
+### 4.1 The signal
 
-- **Time-sharing:** load one model at a time, swap models on demand (load/unload). The model-load time (minutes, File 07 §19) makes swapping expensive — viable for low-frequency model switching, not per-request. Caching loaded model weights in CPU pinned memory speeds reload.
-- **Spatial-sharing:** multiple models resident in GPU memory simultaneously (if they fit) — serve all without swapping. Limited by GPU memory (each model's weights).
-- **Multi-LoRA** (File 18): the special case of many fine-tunes sharing one base — far more memory-efficient than separate full models (one base + adapters vs N models). The preferred multi-model approach when the models share a base.
-- **Orchestration:** Triton Inference Server, Ray Serve (File 17 §13) orchestrate multi-model routing — route each request to the right model/replica, manage loading, scale per-model.
+| Signal | Suitable? | Reason |
+|---|---|---|
+| GPU utilization | **No** | Near 100% from the first request |
+| CPU, memory | No | Unrelated |
+| KV usage | Limited | Cached blocks are not always distinguished from needed ones |
+| Waiting requests or tokens | Good, but *late* | Rises only when it is already full |
+| Requests in the system per replica, compared to the limit | **Good** | Proportional to load, works before the cliff |
+| Token throughput against measured capacity | **Good** | The same, independent of request size |
+| Time of day, forecast | Very good as a complement | The only signal that arrives early enough |
 
-The multi-model decision: if the models share a base (fine-tunes), use multi-LoRA (File 18, hugely more efficient); if they're distinct models, spatial-share (if they fit) or time-share (if not, accepting swap cost) or dedicate replicas per model (isolation). For a platform serving many distinct models, an orchestration layer (Triton/Ray Serve) routes and manages them; for many fine-tunes of one base, multi-LoRA is the efficient path. Multi-model serving consolidates infrastructure (one cluster, many models) but requires managing the loading, routing, and memory across models — the orchestration layer's job (File 17 §13).
+### 4.2 Startup time decides
+
+A simulation: demand rises within 30 minutes from 30 to 100 requests per second. One replica handles 10. At the beginning, there are 4. The autoscaler adds replicas so that they are used to 75% or 60%.
+
+| Startup time | Target 75%: late requests | Target 60% | Longest wait |
+|---|---|---|---|
+| 2 minutes | 0% | 0% | – |
+| 8 minutes | 10% | 0% | 36 s |
+| 15 minutes | 35% | 17% | 260 s |
+
+The same with a *sudden* rise:
+
+| Startup time | Target 75% | Target 60% | Longest wait |
+|---|---|---|---|
+| 2 minutes | 4% | 4% | 180 s |
+| 8 minutes | 18% | 16% | 720 s |
+| 15 minutes | 33% | 31% | 1,350 s |
+
+*(Late means more than 2 seconds of waiting, over a period of two hours.)*
+
+**Three lessons.** With a quick start, a gentle rise is harmless. With a slow one, reserve helps against gentle rises. And *against sudden rises, neither helps*: nothing but a permanent reserve or rejection does. Every minute saved in §2.2 has more effect than a cleverer autoscaling algorithm.
+
+### 4.3 Practice
+
+- Scale **up quickly**, by several replicas at once, and **down slowly**, one every ten minutes, never below a fixed minimum.
+- Combine forecast (before 8 a.m. on weekdays: 8 replicas) with reaction.
+- Warm nodes are the bottleneck in clouds. A GPU instance type can be sold out. Reserve capacity for the peak, or have a second type or region.
+- For disaggregated pools, scale both separately (File 15 §5).
+- Fill the valley at night with batch jobs of low priority, which can be interrupted.
+- KEDA or the HPA with Prometheus metrics are adequate tools. llm-d and Dynamo contain specialized ones.
+- *Scaling to zero* is worthwhile for rare models only if users accept a minute of waiting.
 
 ---
 
-## 7. Chaos Engineering and Failure Testing
+## 5. Overload
 
-Testing the deployment's resilience (File 05 §22):
+When demand exceeds capacity, only one question is open: *who fails, and how?* Without rules, everybody fails, slowly. File 11 §10.1 showed that a server that rejects in time keeps almost its full goodput.
 
-- **OOM handling:** send an oversized request — does the engine reject it gracefully (not crash)? OOM is catastrophic (kills in-flight requests, File 03 §17.1) — test that the memory limits (`--max-model-len`, `--gpu-memory-utilization`) prevent it.
-- **GPU failure:** disable a GPU mid-run — does the replica fail and the load balancer route around it (File 05 §22)? Test the fault-detection and rerouting.
-- **KV cache exhaustion:** saturate with long requests — does the scheduler preempt gracefully (swap/recompute, File 04 §9) or thrash/crash? Test the capacity-cliff behavior (File 04 §18).
-- **Slow clients:** a consumer not reading the output stream — does the engine handle backpressure (not block other requests)? Test the streaming/abort handling (File 04 §28).
-- **Request storms:** a burst exceeding capacity — does the engine shed load (503) rather than queue infinitely (File 04 §18.3)? Test admission control / load shedding.
+**Several lines of defence:**
 
-Verify: graceful degradation (shed load, don't crash), no stale requests (aborts free resources, File 04 §28), proper error responses (503 for overload, not 500 crashes). Chaos engineering validates that the deployment fails gracefully under the inevitable production stresses (OOM attempts, GPU failures, overload, slow clients) — turning "it works in the happy path" into "it degrades gracefully under stress." The LLM-specific failure modes (OOM from long sequences, KV exhaustion, slow streaming clients, request storms) are the ones to test, and graceful handling (reject/shed/drain, don't crash) is the goal.
+1. **Limits per customer** in the gateway, in tokens per minute.
+2. **Global limit** in the router: if every replica's expected wait exceeds the TTFT target, answer with 429 and `Retry-After`.
+3. **Queue limit** in the engine: `--max-num-queued-reqs` in vLLM, `--max-queued-requests` in SGLang.
+4. **Priorities:** paying before free users, interactive before batch.
+
+**Degrade on purpose.** Prepared steps, from mild to severe: pause batch jobs, reduce the maximum output length, reduce the thinking budget, answer free users with a smaller model, close to new sessions. Each step is a switch that has been tested *before* it is needed.
+
+**429 or 503?** 429 says "you, or everybody, send too much, come back later". 503 says "I am not available". Clients and balancers react differently. Some balancers take a server that answers with 503 out of rotation, which makes an overload worse.
+
+---
+
+## 6. Timeouts and Retries
+
+### 6.1 Timeouts
+
+Four limits instead of one:
+
+| Limit | Typical | Purpose |
+|---|---|---|
+| Connection | 2 s | Dead server |
+| First token | 2 to 3 times the SLO | Overload |
+| Between tokens | 10 to 30 s | Hung server |
+| Total | From `max_tokens` · TPOT, generously | Everything else |
+
+A single total timeout of 60 seconds, the default in many proxies, cuts long answers exactly when they are nearly finished. Check *all* intermediate stations: ingress, service mesh, CDN. Turn off response buffering in proxies, or streaming will not be streaming.
+
+**Cancel.** When a client disconnects, the engine must stop computing. Both engines do so if the connection really closes. A gateway that keeps the connection to the engine open wastes tokens on people who left long ago. Test it: start a long request, abort it, and look at the number of running requests.
+
+### 6.2 Retries
+
+A retry of an LLM request is expensive, and in an overload, it is poison: at 30% failures and three attempts, load rises by 39%, just when there is no capacity.
+
+Rules: only for connection errors, 429, and 503. Exponential waiting with random spread. At most two attempts. A *budget*: retries may amount to at most 10% of the traffic. Never after tokens have been delivered, unless the router can continue with the text generated so far.
+
+**A circuit breaker** in the router takes a replica out after, say, five failures in a row, and tries it again after 30 seconds. Limit how many can be out at the same time. If *all* fail, the cause lies elsewhere.
+
+---
+
+## 7. Service Levels
+
+A useful set for a chat service:
+
+| Indicator | Target | Measured |
+|---|---|---|
+| Availability | 99.9% of valid requests end without a 5xx | In the gateway |
+| TTFT | 95% below 1.5 s for prompts up to 8,000 tokens | In the gateway |
+| TPOT | 95% of requests below 40 ms on average | In the gateway |
+| Quality | Regression score no more than 1 point below reference | Daily |
+
+**Per class.** One TTFT target for all prompt lengths is meaningless. 200,000 tokens cannot be processed in 1.5 seconds. Define classes by *uncached* length, or a formula such as `0.5 s + 0.1 s per 1,000 uncached tokens`.
+
+**Error budget.** 99.9% per month permits 43 minutes of total failure or the corresponding number of single errors. If half of it is used up in the first week, postpone risky changes. That is the purpose of the number: it settles arguments about whether to release.
+
+**What does 99.9% cost?** One replica cannot achieve it. Two in the same rack can only if nothing else fails. In general: `N + 1` for maintenance, `N + 2` if one may fail during maintenance, a second zone for power and network failures.
 
 ---
 
 ## 8. Observability
 
-Comprehensive monitoring (File 07 §6, File 11 §28):
+### 8.1 Metrics
 
-- **Metrics (Prometheus):** latency histograms (TTFT/TPOT/E2E percentiles), throughput (tokens/sec, RPS), queue depth (waiting/running/swapped), KV utilization (`gpu_cache_usage_perc`), preemptions, prefix-cache hit rate, GPU utilization (`nvidia-smi`/DCGM). Dashboarded (Grafana).
-- **Alerting:** on leading indicators — `gpu_cache_usage_perc > 90%` (approaching cliff), rising preemptions (thrash), rising queue depth (capacity), latency percentiles breaching SLOs (symptom). Alert *before* the cliff (leading indicators) to scale/shed in time (File 04 §18, File 11 §23).
-- **Logging:** per-request (prompt/output length, TTFT, throughput) for diagnosing pathological requests; engine debug logs (File 11 §11) for deep issues.
-- **Tracing:** distributed tracing (request through gateway → engine → response) for latency attribution; nsys/ncu for kernel-level (File 10 §12).
-- **GPU health:** monitor GPU memory (leak detection — stable after warmup, File 11 §11), temperature, power, errors (DCGM).
+File 11 §32 lists the dashboard. Metric names for alerts:
 
-Observability is the foundation of operations — you can't operate what you can't see. The key signals (KV utilization, queue depth, latency percentiles, preemptions) reveal the deployment's state (capacity, latency, health), and alerting on leading indicators enables proactive response (scale/shed before the cliff). The diagnostic discipline (File 11 §11): from the metrics, distinguish latency (which percentile/metric?) from capacity (queue growing?) problems, map to the cause (File 09 §44's three layers), and act. Observability + alerting + the diagnostic discipline is how the deployment stays healthy and how problems are caught and fixed before they impact users.
+| Purpose | vLLM | SGLang |
+|---|---|---|
+| Queue | `vllm:num_requests_waiting` | `sglang:num_queue_reqs` |
+| Running | `vllm:num_requests_running` | `sglang:num_running_reqs` |
+| KV usage | `vllm:kv_cache_usage_perc` | `sglang:token_usage` |
+| Preemption, retraction | `vllm:num_preemptions` | `sglang:num_retracted_reqs` |
+| Rejections | `vllm:admission_rejections` | HTTP status metrics |
+| Hit rate | `vllm:prefix_cache_hits` / `…_queries` | `sglang:cache_hit_rate` |
+| TTFT | `vllm:time_to_first_token_seconds` | `sglang:time_to_first_token_seconds` |
 
----
+Histograms need suitable limits. If the highest bucket is 10 seconds, a P99 of three minutes looks like 10 seconds.
 
-## 9. Request Timeout and Circuit Breaking
+**Aggregate correctly.** The mean of the P95 values of ten replicas is not the P95 of the service. Add up histograms, then compute quantiles. And always show the *worst* replica beside the sum.
 
-Protecting the system from overload and cascading failures (File 04 §18.3):
+### 8.2 Logs
 
-- **Client timeout:** set the client's timeout greater than the max expected E2E latency (so legitimate long generations aren't cut off) but bounded (so a hung request doesn't wait forever). For long-output workloads (reasoning, File 11 §15), the timeout must accommodate the long generation.
-- **Circuit breaking (Hystrix pattern):** if latency spikes or errors rise (the system is overloaded or failing), the circuit breaker *opens* — rejecting new requests (fast-fail with 503) rather than queuing them into the cliff (File 04 §18) or cascading the failure. This prevents an overloaded system from getting worse (more queuing → more latency → more retries → more load).
-- **Load shedding:** when at capacity (`gpu_cache_usage_perc` critical, queue depth high), return 503 with a `Retry-After` header rather than admitting requests that would violate SLOs (File 04 §18.3). Better to reject some requests cleanly than to degrade all.
-- **Client-side retry with backoff:** clients retry 503s with exponential backoff — spreading the retry load rather than hammering. The `Retry-After` header guides the backoff.
+One line per request: time, request ID, customer, model and adapter version, prompt, cached, and output tokens, TTFT, TPOT, duration, reason for ending, replica. *Not the text.* If you need contents for analysis, use a separate, protected store with a short retention period and consent.
 
-Circuit breaking and load shedding are the defenses against the capacity cliff (File 04 §18, File 11 §23): past `λ_max`, no scheduling saves you, so the system must *shed load* (reject cleanly) rather than collapse (queue into divergent latency). The circuit breaker fast-fails when overloaded/failing, preventing cascade; load shedding returns 503 when at capacity, protecting the SLO-meeting requests; client backoff spreads the retry load. Together they make the system *degrade gracefully* under overload (reject some, serve the rest within SLO) rather than *collapse* (admit all, violate all SLOs, possibly OOM). This is essential operational protection — the engine's scheduler handles within-capacity load, but the gateway's circuit breaking and load shedding handle *over*-capacity, the regime where the engine alone can't help (File 04 §18.3).
+### 8.3 Traces
 
----
+OpenTelemetry connects gateway, router, prefill, transfer, and decode. Both engines export spans (vLLM with `--otlp-traces-endpoint`). In disaggregated systems, there is no other way to answer "where did these two seconds go?"
 
-## 10. SLO Management
+### 8.4 Quality
 
-Operating to meet Service Level Objectives:
-
-- **Define the SLOs:** the latency targets (P95 TTFT, P99 TPOT, File 11 §1), availability (uptime), and any throughput targets — from product requirements. The SLOs define "good enough."
-- **Measure against them:** the latency percentiles (§8) vs the SLO thresholds — is the deployment meeting them? Track the SLO compliance over time.
-- **Goodput as the operating metric** (File 11 §2): the rate of SLO-meeting requests — the real capacity. Operate below the goodput limit (with margin) to meet the SLOs (File 11 §10.3).
-- **Error budgets:** allow a small fraction of SLO violations (an error budget) — operate to stay within it. When the budget is exhausted (too many violations), prioritize reliability over features.
-- **Capacity for the SLO:** size the fleet (File 11 §10.3) so peak load lands within the goodput (SLO-meeting) capacity, with margin for bursts and cold-start lag (§3).
-
-SLO management ties the operations to the product requirements: the SLOs define the targets, the metrics measure against them, the capacity planning (File 11 §10.3) provisions to meet them, and the alerting/scaling/shedding (§§3, 8, 9) keeps the deployment within them. The goodput (File 11 §2) is the unifying metric — it's the SLO-meeting capacity, and operating below it (with margin) is meeting the SLOs. The ops discipline is to define the SLOs, measure compliance, provision for the goodput with margin, and respond (scale/shed) to stay compliant — turning the abstract "meet the SLOs" into the concrete operations (capacity, monitoring, scaling, shedding) that achieve it.
+- **Canary prompts:** 20 fixed prompts per replica and hour with checkable answers. They find a replica with a damaged GPU or a wrong version.
+- **Distributions:** mean output length, share of `finish_reason = length`, share of invalid JSON, frequency of refusals. A sudden shift of the output length by 20% is a reliable sign that something has changed.
+- **Daily evaluation** of a small benchmark on the live service.
+- **User feedback,** per version.
 
 ---
 
-## 11. Security and Multi-Tenancy Operations
+## 9. Rollouts
 
-Operational security for shared inference (File 04 §37):
+### 9.1 What constitutes a version?
 
-- **Authentication and authorization:** API keys (File 07 §2.3), per-tenant access control — at the gateway (File 07 §15).
-- **Rate limiting and quotas:** per-tenant request/token limits (File 07 §15) — shape the arrival stream so no tenant overwhelms the engine (File 04 §18) or exceeds its quota.
-- **Tenant isolation:** prevent cross-tenant interference (noisy neighbor) — via fair scheduling (File 04 §37), per-tenant rate limits, or dedicated capacity for sensitive tenants. Prevent data leakage (one tenant's prompts/outputs visible to another) — important for prefix caching (a tenant's cached prefix must not serve another's request — the cache key must include tenant/adapter identity, File 03 §25.2, File 08 §22).
-- **Input validation:** validate request inputs (size limits, content) at the gateway — prevent oversized requests (OOM, §7) and malicious inputs.
-- **PII and data handling:** prompts/outputs may contain sensitive data — handle per the data-governance requirements (logging, retention, the deployment's privacy policy).
+Not only the model. *Everything* that can change the output or performance: weights and their revision, tokenizer, chat template, default sampling values, engine version, engine options, CUDA and driver versions, hardware type. Give the whole bundle one number, and store it in each log line. "We changed nothing" is almost always wrong. Usually, an image with the tag `latest` was pulled.
 
-Multi-tenant operations layer security and fairness above the engine (at the gateway, File 07 §15): auth, rate limits, quotas, isolation, validation. The engine serves; the gateway governs. The prefix-caching isolation is an LLM-specific concern (a cached prefix must not cross tenants — the cache key includes tenant/adapter, File 03 §25.2, File 08 §22) — a subtle but important security consideration for shared serving. Operating a multi-tenant inference service requires this governance layer (auth, limits, isolation) alongside the engine, ensuring tenants are authenticated, rate-limited, isolated, and their data handled appropriately.
+### 9.2 Steps
 
----
+1. **Offline:** regression tests of quality and performance (File 11 §33).
+2. **Shadow traffic:** copies of real requests go to the new version, and answers are discarded. This shows errors, memory use, and latency under real lengths. It doubles the costs for the sample. Tool calls must not be executed.
+3. **Canary:** 5% of the traffic, then 25%, then 100%, with waiting times and automatic abort.
+4. **Keep the old version ready** for some days.
 
-## 12. A Worked Capacity-Planning Example
+### 9.3 How long must a canary run?
 
-Quantify capacity planning (File 11 §10.3) for a chat service. Suppose: peak load 100 req/s, measured goodput 15 req/s per replica (within SLO, from the latency-throughput benchmark, File 11 §7), cold-start 4 minutes.
+Let the error rate rise from 1% to 2%. To detect this with the usual certainty, about `16 · p(1 − p) / δ² = 2,400` requests per version are necessary. With 5% of 40 requests per second, this takes 20 minutes. For a *quality* difference of one percentage point in a yes/no evaluation, it is 40,000. A canary therefore finds crashes and slowness, and subtle losses of quality have to be found offline.
 
-- **Base replicas:** `100 / 15 ≈ 6.7 → 7 replicas` to handle peak goodput.
-- **Burst margin:** traffic bursts above the mean peak; add ~30% margin → `7 × 1.3 ≈ 9 replicas`. This headroom absorbs bursts without hitting the cliff (File 04 §18).
-- **Cold-start headroom:** since scaling takes 4 minutes (§3), you can't add capacity instantly for a spike — so the headroom (the 9 vs 7) must cover the spike magnitude that can occur within the scaling lag. If spikes can be large/fast, more headroom or pre-warmed standby replicas.
-- **Autoscaling:** KEDA on queue depth (§3), scaling proactively (before saturation) within the 9-replica provisioned range, with the headroom covering the cold-start lag.
-- **Monitoring:** alert on `gpu_cache_usage_perc > 90%` and queue depth (§8) to catch approaching saturation and scale/shed in time.
+**Keep sessions together.** A conversation that alternates between two versions loses its cache and changes its style. Divide traffic by hash of the user and not by request.
 
-So the deployment runs ~9 replicas (7 for peak goodput + ~30% burst/cold-start margin), autoscaling proactively within that range, monitoring the leading indicators. The capacity arithmetic (peak / goodput-per-replica × margin) plus the cold-start consideration (headroom for the scaling lag) gives the fleet size. This is the operational realization of File 11 §10.3 — turning the measured goodput into a provisioned fleet that meets peak load within SLO, with margin for the burstiness and the cold-start lag that LLM serving's slow start imposes. Get the goodput from the benchmark, divide peak by it, add margin, and account for the cold-start lag — the capacity-planning recipe.
+**Two versions with a shared KV store** need different namespaces. KV of the old model is wrong for the new one, even if only the quantization has changed.
 
 ---
 
-## 13. An On-Call Runbook
+## 10. Several Models
 
-A practical runbook for common LLM-serving incidents (synthesizing the diagnostics, File 11 §11):
+| Strategy | Suitable if | Watch out for |
+|---|---|---|
+| Separate replicas per model | Each has steady load | Idle reserve for each |
+| Several models on one GPU | Small models, known sizes | Fixed memory shares, mutual disturbance |
+| Taking turns with sleep mode | Rarely used models | Waiting time at each change |
+| Adapters on one base | Variants of the same model | File 18 |
+| External API for the long tail | Very rare models | Data protection |
 
-- **Latency SLO breach (P99 TPOT high):** check `gpu_cache_usage_perc` (high + preemptions → over-admission/thrash → scale up or lower `max_num_seqs`); check for prefill stalls (P99 TPOT but fine P50 → chunked prefill, File 04 §32); check queue depth (high → capacity → scale).
-- **Latency SLO breach (TTFT high):** check queue depth (high → near `λ_max` → scale/shed); check prefill cost (long prompts → prefix caching if shared).
-- **Throughput collapse:** capacity cliff (File 04 §18) — `gpu_cache_usage_perc` pinned, preemptions high → shed load (circuit breaker, §9), scale up.
-- **OOM / replica crash:** check `--gpu-memory-utilization` (too high?), `--max-model-len` (unbounded?), unexpected long sequences. Lower utilization, bound length (File 03 §17.1). The replica restarts (liveness probe, §2); the LB routes around it (§2).
-- **Replica unhealthy / not ready:** check startup (model load failing? OOM at load? §2). Check the startup probe timeout (too short for the model's load time?).
-- **GPU failure:** the LB routes around the failed replica (§2); investigate/replace the GPU; the fleet degrades (one fewer replica) — scale up if needed.
-- **Memory leak (GPU memory growing):** aborted requests not freeing KV (File 04 §28) — check disconnect handling; restart the replica as mitigation.
-
-The runbook maps incidents (latency breach, throughput collapse, OOM, crash, GPU failure, leak) to diagnostics (the metrics, §8) and actions (scale, shed, lower limits, restart, route around). The on-call discipline: from the alert/symptom, consult the metrics to diagnose (File 11 §11), apply the runbook action, and escalate if it's a novel issue. Most LLM-serving incidents reduce to capacity (scale/shed), memory (limits/OOM), or replica health (restart/route-around) — and the runbook handles these, with the deeper diagnostics (File 11 §11, File 10 §12) for novel performance issues. A good runbook, grounded in the metrics and the mechanisms, makes on-call response fast and reliable.
+Memory shares have to be set explicitly if several engines use one GPU: for example `--gpu-memory-utilization 0.45` for each. MIG separates more strictly.
 
 ---
 
-## 14. Synthesis
+## 11. Hardware Failures
 
-Production operations turn a working inference engine into a reliable, observable, cost-efficient service. The disciplines: **graceful shutdown/draining** (§1) so updates and scale-downs don't drop requests; **health checks** (§2) so traffic goes only to ready replicas (with the slow-start consideration); **proactive autoscaling** (§3) accounting for the multi-minute cold start; **cost optimization** (§4) operating at 70–85% utilization with the stacked levers; **safe rollout** (§5, shadow/canary/blue-green/rolling) validating every change; **multi-model serving** (§6, multi-LoRA for shared bases); **chaos engineering** (§7) verifying graceful degradation; **observability** (§8) with leading-indicator alerting; **circuit breaking/load shedding** (§9) defending the capacity cliff; **SLO management** (§10) operating to the goodput; **security/multi-tenancy** (§11) governing shared serving; **capacity planning** (§12) sizing for peak with margin; and an **on-call runbook** (§13) for incidents. The recurring LLM-specific themes: the **slow cold start** (minutes) shaping autoscaling and capacity (proactive, headroom); the **capacity cliff** (File 04 §18) requiring leading-indicator alerting and load shedding; the **long requests** requiring draining for updates; **OOM** being catastrophic (prevent with limits); and **prefix-caching isolation** for multi-tenancy. Operations is the layer that makes the engine *production-grade* — reliable (graceful degradation, fault tolerance), observable (metrics, alerting), cost-efficient (utilization, levers), and SLO-compliant (capacity, monitoring, shedding). It's the SRE discipline applied to LLM serving, with the LLM-specific wrinkles (cold start, capacity cliff, long requests, OOM, isolation) handled. For an inference engineer, operations is half the job (the other half being the engine/tuning, Files 03–18) — a fast engine that isn't operated well (no draining, reactive scaling, no shedding, poor observability) will have outages, SLO breaches, and wasted cost, while a well-operated deployment (graceful, proactive, observable, defended) delivers reliable, cost-efficient service. The mechanisms (Files 03–18) make it fast; the operations (this file) make it reliable and cost-efficient in production — both are essential, and together they constitute running LLM inference in the real world.
+With 100 GPUs, expect a hardware problem every few weeks, and with 1,000 almost daily.
+
+| Symptom | Likely cause | Action |
+|---|---|---|
+| `Xid` messages in the kernel log | GPU error. The number tells the type | Drain the node, reset the GPU, exchange it if it recurs |
+| Uncorrectable ECC errors | Memory defect | Drain, reset, replace |
+| One replica 10 to 30% slower | Overheating, clock reduction, a degraded NVLink or PCIe connection | Compare clocks, link widths, temperature |
+| All ranks of a replica hang | A collective waits for a dead partner | Restart the whole replica |
+| Garbage from one replica | Silent data corruption, or a wrong version | Take it out, run canary prompts and diagnostics |
+| Network errors between nodes | Cable, switch, wrong interface | Look at the counters of the network cards |
+
+**A replica is one unit.** If one of eight ranks dies, the other seven are useless, and Kubernetes does not know this by itself. *LeaderWorkerSet* restarts multi-node groups together. For wide expert parallelism, engines are developing the ability to continue without a failed rank (File 05 §15).
+
+**Check at admission.** Before a node takes up service: `dcgmi diag -r 2`, an `all_reduce` test, one short model run with known speed and known output. Two minutes prevent many hours of searching.
 
 ---
 
-## 15. Closing
+## 12. Test Failures on Purpose
 
-Running LLM inference in production is the SRE discipline applied to a workload with specific characteristics — slow cold starts, long requests, a sharp capacity cliff, catastrophic OOM, and multi-tenant isolation needs — atop the engine and tuning of Files 03–18. The operational practices (graceful shutdown, health checks, proactive autoscaling, cost optimization, safe rollout, multi-model serving, chaos engineering, observability, circuit breaking, SLO management, security, capacity planning, and on-call runbooks) make the deployment reliable, observable, cost-efficient, and SLO-compliant. The LLM-specific considerations (cold-start lag, capacity cliff, long-request draining, OOM prevention, prefix-cache isolation) distinguish LLM serving operations from stateless web services, and handling them well (proactive scaling, leading-indicator alerting, load shedding, draining, memory limits, tenant-aware caching) is what separates a fragile deployment from a robust one. Operations is the bridge from "the engine works" to "the service is reliable and economical at scale" — the final practical layer atop the mechanisms and tuning. With operations covered, File 20 turns to the business and ecosystem context — the market, the economics, the providers, and the competitive dynamics — in which all this engineering operates, completing the database's arc from the roofline physics (File 01) through the systems internals (Files 03–11), the advanced techniques (File 15), the hardware (File 16), the frameworks (File 17), fine-tuned serving (File 18), operations (this file), and finally the business context (File 20) that motivates and funds it all.
+What has never been tried will not work in an emergency. A program for one afternoon per quarter, first in a test environment, then in production at a quiet hour:
+
+| Test | Expected |
+|---|---|
+| Kill one replica at 70% load | Errors below 0.1%, latency back to normal within a minute |
+| Stop a single rank (`kill -STOP`) | Readiness fails, the replica is taken out and restarted |
+| Send twice the maximum load | 429 for the surplus, goodput stays the same |
+| 50 prompts of maximum length at once | Others remain within the SLO, or priorities take effect |
+| Clients that read slowly or disconnect | Memory constant, requests are cancelled |
+| Make weight storage unavailable | Running replicas unaffected, alarms for starts |
+| Fill the disk | Logs do not stop the server |
+| Turn off a zone | The remaining ones carry reduced service |
+
+Write down what really happened. The list of surprises is the most valuable document of the team.
 
 ---
 
-## 16. Deployment Infrastructure in Practice
+## 13. Capacity and Costs
 
-The concrete infrastructure for deploying the engines (File 07 §8):
+File 11 §29 showed the calculation from traffic to GPUs. In operation, these levers matter, in order of typical effect:
 
-- **Containerization:** vLLM/SGLang ship Docker images; mount the model, expose the port, pass the engine flags as args. The container packages the engine, dependencies, and CUDA runtime.
-- **Kubernetes:** deploy with the NVIDIA GPU Operator (GPU scheduling/drivers), a Deployment (the replicas) + Service (the load balancer), readiness/liveness/startup probes (§2), an HPA or KEDA (§3), resource requests (GPU count, memory), and the `preStop` hook for draining (§1). A Helm chart parameterizes this.
-- **GPU scheduling:** request GPUs (`nvidia.com/gpu: N`) per replica matching the TP degree (File 05); node selectors/affinity to place replicas on GPU nodes with the right hardware (NVLink for TP, §File 05 §8).
-- **Persistent model storage:** models are large (GBs–TBs); store on fast persistent storage (or a model cache) and mount/load at startup (the load time, §2). A model cache (CPU/local SSD) speeds reload across restarts.
-- **Networking:** for multi-node (File 05 §11), configure the InfiniBand/RoCE fabric (NCCL over IB, GPUDirect RDMA) — critical for multi-node collective performance (File 05 §15).
+1. **Fill the valleys.** Utilization over the day is 30 to 50% in many services. Batch work in the remaining hours halves the price per token.
+2. **Cache hits.** A stable beginning of the prompt and cache-aware routing.
+3. **The right model.** Many requests do not need the large one. Routing 60% of the traffic to a model that costs a tenth reduces the bill by 54%.
+4. **Precision:** FP8, FP4 (File 06).
+5. **Speculative decoding** at low and moderate load (File 12).
+6. **Tuning of the engine.** Usually 10 to 30%.
+7. **Negotiating with suppliers,** commitments, second source.
 
-The infrastructure realizes the operational practices: the Deployment + probes + HPA/KEDA implement the replicas, health, and autoscaling; the `preStop` hook implements draining; the GPU Operator and resource requests handle GPU scheduling; the fabric config enables multi-node. A production deployment is this Kubernetes (or equivalent) setup — containerized engines, probed and autoscaled, GPU-scheduled, on fast storage and (for multi-node) a configured fabric — operationalizing the engine and the practices (§§1–13) into a running, managed service. The Helm chart / IaC (infrastructure-as-code) makes it reproducible and version-controlled, completing the operational picture: the engine (Files 03–18), the practices (§§1–13), and the infrastructure (this section) together constitute a production LLM-inference deployment — the full stack from the kernel to the Kubernetes manifest, all in service of reliably and economically serving the model to users within their latency and quality expectations, at a cost the business can sustain and grow on.
+**Show the costs.** Assign each customer and team the uncached prompt tokens and output tokens they cause. Usage falls by itself when it is visible. The most frequent discovery is a forgotten batch job.
+
+---
+
+## 14. Security in Daily Operation
+
+File 07 §12 describes the rules for configuration. In addition:
+
+- **Updates.** Subscribe to the security notices of the engine. Practise an urgent update that takes less than a day.
+- **Secrets.** Prompts contain passwords and personal data. Treat logs, traces, *and KV stores* accordingly. A KV cache on disk permits conclusions about the text.
+- **Isolation of tenants.** `cache_salt` for confidential data, limits per customer, adapter names bound to identity.
+- **Supply chain.** Pin weights by revision hash, use Safetensors only, scan images, do not use `--trust-remote-code` without having read the code.
+- **Administration endpoints** (loading adapters, updating weights, profiling, sleep mode) never on the public port.
+- **Abuse.** Unusual lengths, constant maximum outputs, and many keys from one address indicate stolen accounts.
+
+---
+
+## 15. A Runbook
+
+**"Everything is slow."**
+
+1. *All replicas or one?* One: take it out, then investigate (§11).
+2. *Has traffic changed?* Requests per second, prompt length, hit rate, one customer? Limit the customer.
+3. *Is the queue growing?* Yes: overload. Activate degradation steps, then add capacity.
+4. *Queue empty, but slow?* Preemptions, clocks, a new release, long prompts in the batch.
+5. *Was something released in the last hours?* Roll back first, understand later.
+
+**"TTFT is high, TPOT is normal."** Queue, long prompts, lost cache hits, or slow tokenization and media processing. Look at `prefix_cache_hits`.
+
+**"TPOT is high, TTFT is normal."** Batch too large, prefill in the steps, speculative decoding with poor acceptance.
+
+**"Out of memory."** At start-up: memory share too high or other processes on the GPU. In operation: unusual inputs (images, log-probabilities for prompts). Lower the share by 0.03, limit inputs, and look for the triggering request.
+
+**"The server answers nothing, but is healthy."** A hang. Save stack traces first (`py-spy dump` for all processes), then restart. Without traces, the error remains unexplained.
+
+**"Answers are bad."** Which version, which replica, since when? Send the same prompt to all replicas at temperature zero. If one deviates, take it out. If all are bad, compare template and sampling values with the previous version.
+
+---
+
+## 16. Three Incidents
+
+*(Constructed from typical patterns.)*
+
+**The slow death by health checks.** A team set the liveness probe to `/health_generate` with a timeout of 5 seconds. On a busy day, one server responded too late and was restarted. Its load moved to the other five, and the next one failed. After four minutes, all were restarting, and starting took nine. *Lesson:* liveness must be tolerant. Overload is no reason for a restart.
+
+**The date in the prompt.** After a release of the application, TTFT doubled, and GPU costs rose by 40%. The engine had not changed. A developer had added "Current time: 14:32:07" at the top of the system prompt, and the hit rate had fallen from 71% to 3%. It took two days to find it, because nobody monitored the hit rate. *Lesson:* it belongs on the first dashboard and in the application's tests.
+
+**The replica that lied.** For three weeks, there were isolated complaints about nonsensical answers, never reproducible. One of 24 replicas had a GPU with silent errors. Every 24th request was affected. *Lesson:* canary prompts per replica, and the replica's ID in every log line and response header.
+
+---
+
+## 17. Checklist Before Going Live
+
+- [ ] Startup, readiness, and liveness probes with suitable limits
+- [ ] Drain tested: a rollout under load without errors
+- [ ] Limits for queue, batch, prompt length, output length
+- [ ] Limits per customer, 429 with `Retry-After`
+- [ ] Timeouts at every station, buffering off, cancellation tested
+- [ ] Dashboard with latency, queue, KV, hit rate, errors, per replica
+- [ ] Alerts for symptoms that users feel, each with a runbook entry
+- [ ] Canary prompts, daily evaluation
+- [ ] Versions pinned: weights, image, template, options
+- [ ] Rollback practised, in minutes
+- [ ] Failure of a replica tested at peak load
+- [ ] Internal ports closed, administration endpoints separate
+- [ ] Costs per customer visible
+- [ ] Somebody is responsible at 3 a.m., and knows it
+
+---
+
+## 18. Frequently Asked Questions
+
+**How many replicas at least?** Two for any service with users, three if you update during the day.
+
+**Do I need Kubernetes?** No. For a few servers, systemd, a proxy, and a deployment script are sufficient. Kubernetes pays with many models, teams, or automatic scaling.
+
+**How often should I update the engine?** Every four to eight weeks, and immediately for security holes. Longer gaps make each step larger.
+
+**Can I update without additional GPUs?** Yes, with less capacity for some time (`maxUnavailable: 1`). Do it outside peak hours.
+
+**Spot instances?** For batch work, yes. For interactive traffic only as a supplement, with quick draining and enough regular capacity.
+
+**Should one team operate engine and application?** At the beginning, yes. Later, a platform team is useful. Then agree on SLOs and *prompt rules* in writing, because the application determines the hit rate.
+
+---
+
+## 19. Key Takeaways
+
+1. **Liveness tolerant, readiness strict,** and with a real token.
+2. **Startup time is the most important operational metric.** It determines reserve, scaling, and recovery.
+3. **Drain in the right order:** keep serving, stop accepting, finish, end.
+4. **Scale by load per replica and forecast,** never by GPU utilization.
+5. **Reject early.** A clear 429 is a service, and a timeout is not.
+6. **Version the entire bundle,** and keep the way back open.
+7. **Watch hit rate and quality** as closely as latency.
+8. **Practise failures** before they practise with you.
+
+---
+
+## 20. Source Pointers
+
+- vLLM: `docs/deployment/k8s.md` (probes), `docs/usage/metrics.md`, `docs/usage/security.md`, `docs/features/sleep_mode.md`, model loading extensions; `--shutdown-timeout` in `vllm/config/vllm.py`.
+- SGLang: documentation on observability, model loading, R-Fork, and CUDA graph persistence; `entrypoints/http_server.py` for the endpoints.
+- Kubernetes documentation on probes, pod termination, and LeaderWorkerSet; NVIDIA DCGM and Xid documentation; Google's *Site Reliability Engineering* for error budgets.
+- **In this database:** File 05 §15 (elasticity), File 07 (serving, routing, security), File 11 (load, capacity, monitoring), File 15 §5 and §9 (disaggregated pools), File 16 §16 (deployment), File 18 §15 (adapters).
