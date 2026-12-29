@@ -203,7 +203,7 @@ FlashAttention:       Θ(n² · d² / M)   HBM accesses
 
 Both are quadratic in `n`. FlashAttention wins because `d²/M` is well below 1: with a head dimension of `d = 128` and `M` around 100K values, `d²/M ≈ 0.16`, so it makes roughly 6× fewer HBM accesses. The paper proves that no exact attention algorithm can asymptotically beat this bound across all SRAM sizes. What *does* drop from quadratic to linear is the extra **memory footprint**, because `S` and `P` are never stored. The practical results were a 2–4× speedup over the PyTorch baselines of the time and prompts of 100K+ tokens that fit in memory at all.
 
-### 3.4 FlashAttention-2 and -3
+### 3.4 FlashAttention-2, -3, and -4
 
 **FA-2** repartitions work so that the *query* dimension is parallelized across warps (FA-1 parallelized over K/V), reduces the number of non-matmul FLOPs (rescalings), and cuts shared-memory bank conflicts. It reaches ~70–75% of A100 peak FLOP/s.
 
@@ -459,7 +459,7 @@ Production LLM use (function calling, JSON APIs, tool use, agents) demands outpu
 
 Maintain a finite-state machine (FSM) representing the grammar. At each step, the current FSM state defines a set of *allowed* next tokens; mask all others. The problem is **scale**: vocabularies are 32K–256K tokens, so naively computing "which of the 128K tokens are valid in this state" every step is expensive — 5–15% of decode latency in early implementations.
 
-### 10.2 FSM/PDA-based engines: Outlines and XGrammar
+### 10.2 Automaton-based engines: Outlines, XGrammar, and llguidance
 
 - **Outlines** compiles regexes/JSON-schemas to an FSM and precomputes, per FSM state, the *allowed-token bitmask* over the vocabulary, so runtime is a cheap masked lookup.
 - **XGrammar** (Dong et al., arXiv 2411.15100, from the MLC-AI group at CMU and collaborators) compiles context-free grammars (JSON schema → EBNF → a byte-level **push-down automaton**). It splits the vocabulary into tokens whose validity depends only on the current automaton position, which it precomputes into cached masks, and the small remainder that depends on the stack, which it checks at run time. It handles nested and recursive structures that a plain FSM cannot. It is the default grammar backend in SGLang and the first choice of vLLM's `auto` mode.
@@ -493,7 +493,7 @@ Quantizing **both** weights and activations to INT8 enables **INT8 tensor-core m
 - **LLM.int8()** (Dettmers et al. 2022): mixed-precision decomposition — keep the outlier channels in FP16, quantize the rest to INT8. Correct but the FP16 path limits speedup.
 - **SmoothQuant** (Xiao et al., arXiv 2211.10438): mathematically *migrate* the quantization difficulty from activations to weights by scaling: `(X·diag(s)^{-1})·(diag(s)·W)`. Choose `s` so activations and weights are both quantization-friendly. Enables full INT8 matmul. Requires calibration to choose `s`; vLLM exposes W8A8 paths.
 
-### 11.4 FP8 quantization
+### 11.4 FP8 and FP4 quantization
 
 H100/Ada/Blackwell tensor cores natively support **FP8** in two formats: **E4M3** (4 exponent, 3 mantissa bits — more precision, smaller range, used for weights/activations) and **E5M2** (5 exponent, 2 mantissa — more range, used for gradients/KV). H100 FP8 peak is ~1979 TFLOP/s vs ~989 BF16 → 2×. FP8 inference uses per-tensor or per-channel scales, static (calibrated) or dynamic (computed online). DeepSeek-V3 was trained largely in FP8 and ships FP8 weights. FP8's exponent handles activation outliers that force INT8 schemes into calibration tricks, so W8A8-FP8 with dynamic activation scales is the easiest high-quality option on H100 and later. Measured gains over BF16 depend on the workload: up to the 2× hardware ratio in compute-bound prefill, and close to 2× in bandwidth-bound decode because the weight read halves.
 
