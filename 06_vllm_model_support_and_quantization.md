@@ -1,283 +1,365 @@
-# vLLM Model Execution — Quantization, Weight Loading, and Model Support
+# vLLM Model Execution — Model Runner, Quantization, Weight Loading, and Model Support
 
-> **Standard reference file.** This file covers the model-execution layer of vLLM: the forward-pass pipeline from scheduler output to sampled tokens, the attention metadata that addresses the paged KV cache, the quantization methods and their kernels, weight loading, the model architecture registry, MoE execution, speculative decoding integration, and vision-language model support. Prerequisites: File 02 (architecture), File 03 (paged KV), File 04 (scheduler), File 05 (distributed).
+> **Scope:** This file follows a scheduling decision into the GPU worker: how a batch is assembled, how the forward pass is compiled and fused, how quantized weights are executed, how checkpoints are loaded, and how new model architectures are supported.
+>
+> **Checked against:** vLLM 0.36.0 source and documentation. Last revised 2026-12-29.
 
 ---
 
-## 1. The Model Execution Pipeline
+## 1. From Decision to Tokens
 
-A single engine step flows through a well-defined call chain:
+The scheduler (File 04) produces a map from requests to token counts. Turning it into tokens passes through these layers:
 
 ```
-LLMEngine.step()
-  → Scheduler.schedule()              # decide the batch (File 04)
-  → Worker.execute_model()            # per-GPU worker (File 05)
-    → ModelRunner.execute_model()     # build batch tensors, run forward
-      → model.forward()               # the transformer forward pass
-      → Sampler                        # apply sampling params, draw tokens
-  → process outputs, detokenize, stream (File 07)
+EngineCore.step()
+  └─ Scheduler.schedule()                       → SchedulerOutput
+  └─ Executor.execute_model(output)             broadcast to all workers
+       └─ Worker (one process per GPU)
+            └─ Model Runner V2
+                 1. update persistent state      new requests, new block IDs
+                 2. build the input batch        tokens, positions, block tables
+                 3. forward pass                 compiled model, CUDA graph
+                 4. sample                       logits → token IDs, on the GPU
+                 5. copy results to the CPU      asynchronously
+  └─ Scheduler.update_from_output()
 ```
 
-The **`ModelRunner`** is the linchpin between the scheduler's abstract plan and the GPU. It receives the `SchedulerOutputs` (File 04 §22) and constructs the concrete input tensors the model consumes: the packed `input_ids`, the `positions` (continuing from each sequence's `num_computed_tokens`, File 02 §19), the `slot_mapping` (where to write each token's K/V, File 03 §3.2), the per-sequence block tables, and the attention metadata. It then calls `model.forward()`, gets logits, and invokes the sampler. On subsequent steps it does this again with the updated batch — the relentless per-step heartbeat (File 04 §38).
-
-### 1.1 ModelRunner responsibilities
-
-- **Batch preparation:** gather scattered per-sequence state into packed, GPU-ready tensors with the ragged-batch indices (`cu_seqlens`/`seq_lens`) for varlen attention (File 02 §20).
-- **CUDA graph management:** for decode batches of captured sizes, replay a pre-captured CUDA graph instead of eager execution (File 09 §CUDA graphs), padding the batch to the nearest captured size.
-- **Attention metadata construction:** build the `AttentionMetadata` the kernel needs to address the paged cache correctly for the mixed prefill+decode batch.
-- **Sampling invocation:** pass logits and per-sequence sampling params to the sampler.
+The runner is `vllm/v1/worker/gpu/model_runner.py`, known as **Model Runner V2** (MRV2). It replaced the runner that shipped with the first V1 releases, which has been removed. Its design explains much of vLLM's current performance, so we start there.
 
 ---
 
-## 2. Attention Metadata
+## 2. Model Runner V2
 
-The attention kernel (File 03 §4, File 10) must correctly address a *paged*, *variable-length*, *mixed-phase* batch. The `AttentionMetadata` dataclass carries everything it needs:
+### 2.1 Persistent state, separate from inputs
 
-- **`num_prefills`, `num_prefill_tokens`, `num_decode_tokens`:** the split between prefill and decode work in this batch, so the kernel (or the two kernels) can handle each phase. Prefill sequences contribute many tokens; decode sequences contribute one each.
-- **`slot_mapping`:** for each token in the batch, the absolute physical KV slot (`physical_block × block_size + offset`) to write its K/V into. This is how new K/V lands in the right place in the paged pool (File 03 §3.2).
-- **`seq_lens` / `context_lens`:** the KV length each sequence attends over (its full cached context).
-- **`block_tables`:** per-sequence logical→physical block maps, so the kernel can gather cached K/V from scattered physical blocks.
-- **`query_start_loc` / `cu_seqlens`:** the cumulative query-length index marking each sequence's span in the packed buffer — query length `n` for a prefilling sequence's chunk, 1 for a decoding sequence.
-- **Max sequence lengths** and other scalars for kernel launch configuration.
+Consecutive steps are nearly identical: the same requests, one more token each. Rebuilding every tensor in Python each step is a waste. The first V1 runner therefore kept a persistent batch and used it *directly* as model input. That forced state into batch order. Whenever a request joined or left, rows had to be moved, and a second copy of every request's state was needed for safety.
 
-This metadata is the contract between the scheduler/runner and the attention backend. Building it correctly — especially the `slot_mapping` and `block_tables` for a batch mixing fresh prefills, cache-hit prefills, and ongoing decodes — is exactly where the position/cache-consistency bugs of File 02 §19 and File 03 §35 live. Different attention backends (FlashAttention, FlashInfer, Triton) consume slightly different metadata layouts, so vLLM has per-backend metadata builders.
+MRV2 separates the two:
 
----
+- **State tables** live mostly on the GPU. Each has a fixed number of rows (1,024 by default), and a request keeps the *same row* from admission to completion.
+- **Input tensors** are gathered from the tables every step, in whatever order the attention backend wants, by small GPU kernels.
 
-## 3. Quantization Support
+A preempted request gives up its row, and when it returns it is treated as new. There is no reordering and no backup copy.
 
-vLLM supports a broad set of quantization methods (foundations in File 02 §11), each implemented as a custom linear layer that replaces `nn.Linear` and a matching matmul kernel. The `--quantization` flag (or auto-detection from the checkpoint's quantization config) selects the method.
+### 2.2 The GPU is a queue
 
-### 3.1 GPTQ (W4A16)
+MRV2 assumes asynchronous scheduling (File 04 §13). The CPU only *enqueues* work on a CUDA stream and never waits for a value. That rule has practical consequences:
 
-`GPTQLinear` stores 4-bit quantized weights plus per-group scales and zero-points. At inference, the weights are dequantized and multiplied by FP16 activations. Two kernel paths:
-- **Marlin kernel** (A100/H100): a highly optimized INT4×FP16 matmul that interleaves dequantization with the GEMM, achieving near-FP16 throughput at 4-bit storage (File 02 §11.2). Marlin is the reason GPTQ W4A16 is fast on modern GPUs.
-- **Generic CUDA kernel:** a fallback for older GPUs without Marlin support, slower but correct.
+- **Token IDs stay on the GPU.** The input of step N+1 is gathered from the output of step N in device memory.
+- **Positions and lengths are computed on the GPU** where they depend on how many speculative tokens were accepted, which the CPU does not know yet.
+- **No shared buffers.** If the CPU overwrites a pinned buffer while the GPU is still copying from it, inputs are corrupted silently. The old runner guarded such regions with a barrier. MRV2 copies into a temporary pinned buffer instead, so that nothing is ever shared.
 
-`--quantization gptq`. The group size (e.g. 128) and the TP-divisibility constraint it imposes (File 05 §19) come from the checkpoint's quantization config.
+### 2.3 Sending differences
 
-### 3.2 AWQ (W4A16)
+For large tables such as block tables, a full copy per step would be expensive. `StagedWriteTensor` collects the changes on the CPU, packs them into one contiguous buffer, copies it once, and applies them with one kernel. A step in which three requests received a new block transfers a few dozen bytes.
 
-`AWQLinear` uses the AWQ algorithm (activation-aware scaling, File 02 §11.2) with its own INT4 matmul kernel. AWQ often matches or beats GPTQ accuracy at the same bit-width because it protects salient (high-activation) channels. `--quantization awq`. Like GPTQ, it's weight-only — activations stay FP16, so it helps memory-bound decode and total footprint, not compute-bound prefill (File 02 §FAQ).
+### 2.4 The sampler
 
-### 3.3 FP8 (W8A8 and weight-only)
-
-On H100/Ada/Blackwell, vLLM supports native **FP8** (E4M3/E5M2). `--quantization fp8`. FP8 W8A8 uses the FP8 tensor cores (~2× BF16 TFLOP/s) for both prefill and decode, with per-tensor or per-channel scaling (static calibrated or dynamic). FP8 KV cache (`--kv-cache-dtype fp8_e5m2`) is a separate, composable knob (File 02 §7, File 13). FP8 is the friendliest quant for TP (clean scale sharding, File 05 §19) and the preferred low-precision path on Hopper. Benchmark: LLaMA-3 70B FP8 ≈ 1.8× BF16 throughput on H100.
-
-### 3.4 INT8 W8A8
-
-SmoothQuant-based INT8 (File 02 §11.3): `--quantization` with an INT8 method, requiring a calibration dataset to compute the activation scaling factors that migrate outlier difficulty to weights. Enables INT8 tensor-core matmul (2× FP16 on A100, which lacks FP8). Per-tensor/per-channel/per-token activation quantization trade accuracy for speed.
-
-### 3.5 Other methods and GGUF
-
-- **SqueezeLLM:** non-uniform (sensitivity-based) quantization with sparse outlier storage.
-- **GGUF loading:** vLLM can load community GGUF checkpoints (llama.cpp's format, File 02 §11.5) by dequantizing to FP16 for GPU execution — convenient for models only distributed as GGUF, though it forgoes GGUF's native low-bit compute (which is CPU-oriented anyway).
-- **bitsandbytes** (NF4/INT8): supported for QLoRA-style 4-bit base models (File 18 §QLoRA).
-
-### 3.6 Choosing a method (recap)
-
-Per File 02 §11.6: memory-bound large-model decode → W4A16 (AWQ/GPTQ) or FP8 weights; compute-bound prefill on H100 → FP8 W8A8; KV-bound long context → FP8 KV cache on top. Always validate task accuracy — quantization error is data-dependent.
+Sampling also runs on the GPU without a round trip. The order is: logit bias, penalties, and bad words; temperature; min-p, top-k, and top-p; then the draw by the **Gumbel-max** method, `argmax(logits + noise)`. The noise comes from a counter-based generator keyed by the request's seed and position, so a seeded request gives the same draw whatever batch it runs in. Log-probabilities are computed only for the top entries that were requested, without ever materializing a normalized distribution over the full vocabulary for every row.
 
 ---
 
-## 4. Weight Loading
+## 3. The Input Batch
 
-The weight loader (`vllm/model_executor/model_loader/`) handles the model's parameters from checkpoint to sharded GPU tensors.
+The forward pass receives two model inputs and one bundle of metadata.
 
-- **Formats:** HuggingFace **safetensors** (preferred — supports lazy/partial reads for efficient sharded loading, File 05 §18), legacy PyTorch `.bin` (pickle, must be fully loaded then sharded), and GGUF (with dequantization).
-- **Sharded loading for TP/PP:** each rank loads only its shard of each weight (File 05 §18) — under TP, its column/row slice; under PP, its layers. This keeps per-rank load time and memory to `weights / num_ranks`.
-- **Streaming load:** for very large models, weights are read and placed incrementally to avoid a CPU memory spike that would OOM the host.
-- **Auto device mapping:** distributes weights across the available GPUs per the TP×PP layout.
-- **Quantized checkpoints:** the loader reads the quantization config, instantiates the right quantized linear layers (§3), and loads the quantized weights plus scales/zeros, sharding the scales consistently with the weight partitioning (File 05 §19).
+| Tensor | Shape | Content |
+|---|---|---|
+| `input_ids` | `[tokens]` | All tokens of all requests in the step, concatenated |
+| `positions` | `[tokens]` | Absolute position of each token |
 
-Load time is operationally significant: a 70B model in BF16 is 140 GB, which at PCIe/NVMe read speeds takes minutes; sharded parallel loading across ranks is what keeps cold start to minutes rather than tens of minutes (File 19 §readiness, File 11 §autoscaling).
+The metadata, one bundle per attention backend and KV cache group, describes the ragged structure: which tokens belong to which request, how many tokens each has in its cache, the block table rows, and the **slot mapping**, the physical position where each token's new K and V must be written.
 
----
+There is no batch dimension and no padding in principle. When a CUDA graph is used, the token count is rounded up to the next captured size, and the extra rows write to the null block.
 
-## 5. The Model Architecture Registry
-
-vLLM supports each model family via a module in `vllm/model_executor/models/` that implements the architecture using vLLM's parallel layers (Column/RowParallelLinear, VocabParallelEmbedding, the paged attention, FusedMoE, etc.).
-
-- **Autodetection:** the architecture is read from the checkpoint's `config.json` `architectures` field (e.g. `LlamaForCausalLM`), and vLLM dispatches to the matching model module.
-- **Required interface:** each model implements `forward()` (the transformer forward pass, wired to use the paged attention and the parallel layers) and `load_weights()` (mapping checkpoint parameter names to the model's sharded parameters, handling fused-QKV packing, gate/up fusion, etc.).
-- **Supported families** (a non-exhaustive list): LLaMA (1/2/3), Mistral/Mixtral, Qwen (1/1.5/2/2.5, MoE variants), Phi, Gemma (1/2), Falcon, GPT-2, GPT-NeoX, OPT, BLOOM, Baichuan, ChatGLM, DeepSeek (V2/V3 with MLA), Command-R/Cohere, StableLM, MPT, and many more, plus vision-language models (§8). The breadth of model support is one of vLLM's defining strengths versus engines requiring per-model porting (TensorRT-LLM, File 17).
-
-Adding a new model means writing this module — implementing the architecture with vLLM's parallel/paged primitives and the weight-name mapping. The primitives (parallel layers, paged attention, fused kernels) do the heavy lifting, so a new model that's architecturally similar to an existing one (most are LLaMA-like) is often a modest addition.
+The metadata is placed in a **forward context**, a thread-local object that attention layers read, rather than being passed through every function of the model. Model code thus stays close to the published reference implementation: it calls attention on Q, K, and V and knows nothing about paging.
 
 ---
 
-## 6. MoE Model Execution
+## 4. Compilation and CUDA Graphs
 
-Mixture-of-Experts models (File 02 §4.2, §21; File 05 §5) execute through vLLM's **`FusedMoE`** layer.
+### 4.1 Optimization levels
 
-- **Routing:** the router projection produces expert logits; top-k selection and gate softmax pick and weight each token's experts.
-- **Fused grouped GEMM:** the `fused_moe` Triton kernel groups tokens by their selected expert, pads each group to a tensor-core-friendly multiple (e.g. 16), and runs the per-expert FFN as a grouped matmul over stacked expert weights `[num_experts, d_ff, d_model]` and `[num_experts, d_model, d_ff]`. It supports quantized expert weights (GPTQ/AWQ/FP8) by dequantizing per group inside the kernel.
-- **Scatter/combine:** processed tokens are scattered back to their positions and combined with the gate weights.
-- **Expert parallelism:** `--enable-expert-parallel` distributes experts across GPUs with the dispatch/combine all-to-all (File 05 §5).
+| Level | What it does | Use |
+|---|---|---|
+| `-O0` | No compilation, no graphs | Development, debugging |
+| `-O1` | `torch.compile`, quick fusions, piecewise CUDA graphs | Fast startup |
+| `-O2` (default) | More fusions, full and piecewise graphs | Production |
+| `-O3` | Currently the same as `-O2` | Reserved |
 
-The padding-to-16 on imbalanced routing wastes some compute (File 02 §21.3), and the data-dependent routing makes MoE decode latency noisier than dense (File 02 §FAQ). For very large MoE (DeepSeek-V3), vLLM combines `FusedMoE` + EP with the MLA attention path (§7) and FP8.
+Individual options override the level.
 
----
+### 4.2 `torch.compile` in vLLM
 
-## 7. MLA Execution for DeepSeek Models
+vLLM captures the model with TorchDynamo into a graph whose token count is symbolic, splits it at attention operations, and compiles the pieces. Two things are gained. General kernel fusion by Inductor is one. The more valuable one is **custom passes**, which recognize sequences of operations and replace them with hand-written fused kernels, without any change in the model code.
 
-DeepSeek-V2/V3's Multi-head Latent Attention (File 02 §2.4, File 15 §MLA) is implemented in `vllm/model_executor/models/deepseek_v2.py` (and V3 variant). Key execution points:
+Compiled artifacts are cached in `VLLM_CACHE_ROOT`, keyed by model, configuration, and versions. Keep that directory across restarts, and start one instance first to fill it when you deploy many.
 
-- **Latent KV cache:** the cache stores the low-rank latent `c_KV` (and the decoupled RoPE keys `K_R`), not full K/V — the ~64× KV reduction that makes DeepSeek's long context economical.
-- **Weight absorption:** at load time, the up-projection matrices `W_UK`/`W_UV` can be absorbed into the query projection (`W_Q_absorbed = W_Q · W_UKᵀ`), so attention computes directly from `c_KV` without materializing full K/V — eliminating a matmul per layer at inference (File 15 §MLA optimization).
-- **FlashAttention compatibility:** a common implementation materializes K/V from the latent before a standard attention kernel (losing some MLA efficiency); a native MLA attention kernel (which attends directly on the latent) is a performance frontier. The block manager must reserve space for the latent plus the RoPE keys per token (File 03 §35's FP8-scale-style consideration generalizes to MLA's latent layout).
+### 4.3 Fusions worth knowing
 
-MLA is the clearest example of inference-aware architecture (File 02 §22) requiring engine-side support: the engine must know to cache the latent, absorb the up-projections, and handle the decoupled RoPE — none of which a generic attention path provides.
+| Fusion | What disappears | Reported effect |
+|---|---|---|
+| All-reduce + RMSNorm (+ residual add) | A kernel launch and two memory round trips at each of the 2 all-reduces per layer | 5–20% end to end at small batches with TP |
+| RMSNorm + quantization | A pass that only converts to FP8 | 1–4% |
+| SiLU + multiply + quantization | The same, in the FFN | 1–4% |
+| Attention + output quantization | The same, after attention | 3–7%; needs the full graph; off by default |
+| Q/K norm + RoPE | Two small kernels | 2–3%; off by default |
 
----
+The effects are largest at small token counts, where launch overhead dominates.
 
-## 8. Speculative Decoding Implementation
+### 4.4 Graph modes
 
-vLLM's speculative decoding (`vllm/spec_decode/`, full treatment File 12) wraps a draft and a target model.
-
-- **`SpecDecodeWorker`** orchestrates: run the draft model `K` steps to propose `K` tokens (plus the logits needed), then run the target model over all `K+1` positions in a single forward pass (a mini-prefill verification).
-- **Rejection sampling:** the `RejectionSampler` accepts/rejects each proposed token per the speculative-sampling rule (accept with probability `min(1, p/q)`, File 12 §1), producing a target-distributed output.
-- **`BatchExpansionTop1Scorer`** and related machinery handle scoring the proposals against the target in batch.
-- **Flags:** `--speculative-model` (the draft), `--num-speculative-tokens` (`K`), `--speculative-draft-tensor-parallel-size` (the draft can use a different, usually smaller, TP degree).
-
-The scheduler integration (File 04 §19) accounts for the variable accepted-tokens-per-step and the larger per-step KV growth. Draft and target can run on different CUDA streams to overlap (File 12). EAGLE/Medusa variants (feature-level and multi-head drafts) are supported, trading separate-draft memory for in-model draft heads.
-
----
-
-## 9. Vision-Language Models (VLMs)
-
-vLLM supports multimodal models (full treatment File 14) through a multimodal input path.
-
-- **`MultiModalInputs`** carries pixel values, pre-computed image embeddings, or features alongside the text token IDs.
-- **Image token placeholders:** an `IMAGE_TOKEN_ID` marks positions in the token sequence where image features are injected. The visual encoder (ViT/CLIP/SigLIP) processes the image (on GPU, or CPU per configuration) into features, which replace the placeholder positions' embeddings before the LLM forward pass.
-- **`MultiModalPlugin`** per modality handles preprocessing and feature extraction.
-- **Image prefix caching:** because image features are fixed for a given image regardless of the question, the image's KV can be prefix-cached (File 03 §6, File 14) — a large saving for multi-turn visual QA on the same image. SGLang's RadixAttention (File 08) is a natural fit for this.
-- **Supported VLMs:** LLaVA-1.5/NeXT, InternVL-2, Qwen-VL-2, Pixtral, LLaMA-3.2-Vision, and others. The image-token count and injection style vary by model (File 14 §VLM patterns).
+A CUDA graph records the kernel launches of a forward pass and replays them with one call. vLLM captures graphs for a set of sizes at startup. `FULL` graphs cover the entire forward pass, including attention, and need uniform shapes, which decode has. `PIECEWISE` graphs cover everything between attention operations, which run normally, so they also work for mixed batches. The default, `FULL_AND_PIECEWISE`, uses the first when it can and otherwise the second. Very large prefill steps run without graphs, since launch overhead does not matter there. File 09 explains the mechanism.
 
 ---
 
-## 10. The Sampler
+## 5. Quantization: the Landscape
 
-After the forward pass produces logits, the **Sampler** applies the per-sequence `SamplingParams` (File 02 §8, File 07 §sampling params): penalties (presence/frequency/repetition), temperature, top-k, top-p, then draws a token with the per-sequence RNG seed. Under TP it operates on vocab-parallel logits with the sampling collective (File 05 §17, §33). It also handles:
-- **`n` parallel samples** and **`best_of`** (generate more, return the best by cumulative logprob).
-- **`logprobs` / `prompt_logprobs`:** returning token log-probabilities (requires the full distribution, so the more expensive logit gather, File 05 §33).
-- **Structured-decoding masks:** applying the grammar matcher's allowed-token mask before sampling (File 02 §10, File 04 §29, File 08 XGrammar).
-- **Stop conditions:** EOS, `max_tokens`, stop strings (with incremental detokenization, File 02 §18.3).
+### 5.1 Two questions
 
-The sampler is a fused GPU kernel for efficiency at batch scale (File 02 §8.5), branching on per-sequence parameters.
+Every scheme is described by two numbers: how weights are stored (`W`) and how activations enter the multiplication (`A`).
 
----
+| Scheme | Weights | Activations | Strength | Hardware |
+|---|---|---|---|---|
+| FP8 | FP8 | FP8 | 2× compute and bandwidth against BF16; nearly lossless | Hopper, Ada, Blackwell and newer |
+| W4A16 | INT4 or FP4 | BF16 | 4× smaller weights; compute unchanged | Any |
+| W4A8 | INT4 | INT8 or FP8 | Small weights and faster compute | Hopper and newer |
+| W4A4 (NVFP4, MXFP4) | FP4 | FP4 | 4× compute and bandwidth | Blackwell, Rubin, recent AMD |
+| W8A8 INT8 | INT8 | INT8 | For GPUs without FP8 | Ampere, CPUs |
 
-## 11. Synthesis
+### 5.2 Where checkpoints come from
 
-The model-execution layer is where the scheduler's plan (File 04), the paged KV cache (File 03), the distributed sharding (File 05), and the model architecture (File 02) all converge into a concrete forward pass. The `ModelRunner` builds the batch tensors and attention metadata; the model's parallel/paged/quantized layers run the forward pass; the sampler draws tokens. Quantization (GPTQ/AWQ/FP8/INT8) is realized as custom linear layers with matching kernels (Marlin, FP8 tensor cores) that trade precision for memory and/or compute. The architecture registry makes vLLM's broad model support possible by expressing each model in terms of reusable parallel/paged primitives. MoE, MLA, speculative decoding, and VLMs are specializations requiring engine-side support beyond the generic path. Together this layer turns "a batch of sequences to run" into "logits, then tokens," every step — the muscle that the scheduler (nervous system, File 04), the distributed runtime (skeleton, File 05), and the kernels (File 10) combine to drive. File 07 covers how requests reach this engine (the serving and API layer) and how tokens stream back.
+vLLM reads the scheme from the checkpoint's configuration. No flag is needed for a pre-quantized model.
 
----
+- **Published by the lab.** Increasingly the reference itself: DeepSeek in FP8 or mixed FP4 and FP8, gpt-oss in MXFP4, Kimi K2.5 and later in INT4 or MXFP4.
+- **LLM Compressor**, a project under the vLLM organization, writes the `compressed-tensors` format and covers all schemes in the table.
+- **NVIDIA ModelOpt**, for FP8 and NVFP4.
+- **AWQ and GPTQ** checkpoints from older tools still load. **AMD Quark** and **Intel Neural Compressor** are supported for their platforms. **TorchAO** support is deprecated, and **GGUF** needs the `vllm-gguf-plugin`.
+- **Online quantization:** `--quantization fp8` converts a BF16 checkpoint while loading, with dynamic activation scales and no calibration. It is the quickest way to test FP8.
 
-## 12. Quantization Trade-offs, Quantified
+### 5.3 Mixed precision is normal
 
-To make §3's method choice concrete, consider LLaMA-3 70B and the memory/throughput/accuracy trade-offs of each scheme:
-
-| Scheme | Weight memory | Decode speed vs BF16 | Prefill speed vs BF16 | Accuracy impact | Hardware |
-|---|---|---|---|---|---|
-| BF16 | 140 GB | 1.0× | 1.0× | baseline | all |
-| FP8 W8A8 | 70 GB | ~1.6–1.8× | ~1.8× | <0.5% | H100+ |
-| INT8 W8A8 | 70 GB | ~1.5× | ~1.7× | ~0.5–1% | A100+ |
-| GPTQ/AWQ W4A16 | 35 GB | ~1.5–2× (memory-bound) | ~1.0× (compute unchanged) | ~0.5–2% | A100+ (Marlin) |
-| W4 + FP8 KV | 35 GB + half KV | further KV gains | — | additive | H100+ |
-
-The key reasoning, restated: **W4A16 (GPTQ/AWQ)** wins on *memory* (4× weight reduction → fits a 70B on a single 80 GB GPU, or leaves more KV room) and on *decode* (less weight to read, the memory-bound bottleneck), but does *nothing* for prefill (the matmul still runs in FP16 after dequant). **FP8/INT8 W8A8** wins on *both* phases by using low-precision tensor cores, but only halves (not quarters) the weight memory. So the optimal choice depends on the binding constraint: fitting a big model on few GPUs → W4A16; maximizing prefill throughput on H100 → FP8 W8A8; long-context concurrency → add FP8 KV. The "~1.5–2×" decode range for W4A16 reflects how memory-bound the workload is — the more bandwidth-bound (large model, small batch), the closer to the full 4× weight-read reduction the speedup gets.
-
-A worked memory consequence: LLaMA-3 70B in W4A16 is 35 GB, fitting on a single 48 GB GPU (e.g. L40S) with ~13 GB for KV — enabling single-GPU 70B serving that BF16 (140 GB) makes impossible. This is why quantization is not just an optimization but an *enablement*: it changes which models fit which hardware, reshaping the deployment topology (File 05 §12, File 16).
+A model is rarely quantized uniformly. The LM head, embeddings, routers, and often attention stay at higher precision, while FFN or expert weights carry the savings. The checkpoint lists the exceptions by layer name. If a quantized model gives poor results, compare that list with the reference model's first.
 
 ---
 
-## 13. Attention Backend Selection
+## 6. Quantization: the Kernels
 
-vLLM chooses among attention backends (`vllm/attention/backends/`) based on hardware, model, and configuration:
+The same checkpoint can be executed by different kernels, and the choice is visible in the startup log.
 
-- **FlashAttention:** the default on many NVIDIA GPUs for the dense (non-paged-prefill) and standard paths; FA-2/FA-3 depending on the GPU (File 02 §3, File 10).
-- **FlashInfer:** the high-performance paged-attention backend (File 03 §16.4, File 10) — paged KV, varlen batches, prefix-cache awareness, GQA-optimized grouping. Often the fastest on H100; enabled via configuration/environment (`VLLM_ATTENTION_BACKEND=FLASHINFER` or auto-selection).
-- **XFormers:** a memory-efficient attention fallback for hardware/cases where FlashAttention isn't available.
-- **Triton:** pure-Triton attention kernels, used as a fallback (including on AMD ROCm where FlashInfer may be unavailable, File 16).
+| Kernel family | Schemes | Notes |
+|---|---|---|
+| **Marlin** | W4A16, FP8 weights with BF16 compute | Repacks weights at load time; mature; always uses 16-bit activations |
+| **Humming** | Most combinations, including W4A8 and FP4 | Generated just in time for the requested types |
+| **CUTLASS** | FP8, NVFP4 | NVIDIA templates; dense and grouped |
+| **DeepGEMM** | FP8 block-scaled, FP4 MoE | From DeepSeek; experts |
+| **TRTLLM-gen, FlashInfer** | FP8, NVFP4, MXFP4 | From NVIDIA; Blackwell and newer |
+| **Triton** | BF16, FP8 | Portable fallback |
+| **AITER, Composable Kernel** | FP8, MXFP4 | AMD |
 
-The selection considers: GPU compute capability (FA-3 needs Hopper; FlashInfer has its own requirements), the attention variant (MLA needs special handling, §7), the dtype (FP8 paths), and whether features like prefix caching or sliding window are active. The backend determines the exact `AttentionMetadata` layout (§2). For production NVIDIA deployments, FlashInfer is generally preferred for its paged-KV performance; the engine picks a correct default but the backend can be overridden for tuning (File 11). A backend mismatch (e.g. a page size incompatible with the configured block size, File 03 §13) surfaces as a kernel error or silent slowdown.
+`--linear-backend` and `--moe-backend` override the automatic selection.
 
----
+### 6.1 Silent fallbacks
 
-## 14. LoRA Integration in the Model Layer
-
-Multi-LoRA serving (full treatment File 18) touches the model-execution layer through specialized layers and kernels:
-
-- **LoRA-aware linear layers:** the base linear layer is wrapped so that, for each request, the appropriate adapter's low-rank `B·A` update is added to the base output: `y = x·W_0 + x·(B·A)`. 
-- **Punica / SGMV kernels:** a single batch may contain requests using *different* adapters. The **Punica** `bgmv` (batched grouped matrix-vector) kernel applies each request's adapter in one batched operation without materializing the full `ΔW` per request — `bgmv_shrink` (`A·x`) then `bgmv_expand` (`B··`) — so mixed-adapter batches run efficiently (File 18 §Punica).
-- **Adapter management:** `LoRAManager` / `LRUCacheWorkerLoRAManager` keep up to `--max-loras` adapters resident in GPU memory, evicting LRU and loading from CPU/disk on demand. The scheduler accounts for adapter slots as a second resource (File 04 §21).
-
-The model runner threads each request's adapter ID into the forward pass so the LoRA kernels apply the right adapter per request. This makes serving hundreds of fine-tuned adapters on one base model practical (the SaaS multi-tenant pattern, File 18 §multi-LoRA, File 20).
-
----
-
-## 15. KV Cache Dtype Handling
-
-The model-execution layer must write and read the KV cache in the configured dtype (File 02 §7, File 13):
-
-- **`--kv-cache-dtype auto`:** matches the model dtype (BF16/FP16).
-- **`fp8_e5m2` / `fp8_e4m3`:** quantize K/V to FP8 on write, dequantize on read, halving KV memory and bandwidth (H100+). Requires storing per-tensor/per-layer scales alongside the blocks (File 03 §35) and an attention kernel that handles FP8 KV.
-- **INT8 KV:** per-token scaling for better accuracy than per-tensor.
-
-The quantization happens in the K/V write path (after the QKV projection, before storing to the paged pool) and the dequantization in the attention kernel's K/V load. The block layout reserves space for the scales. KV dtype composes with weight quantization — e.g. W4A16 weights + FP8 KV — to attack both the weight-read and KV-read bandwidth bottlenecks simultaneously (File 13 §KV quantization).
-
----
-
-## 16. Appendix: Configuration Reference and Pitfalls
-
-Key model/quantization flags:
-- **`--quantization`** (`gptq` | `awq` | `fp8` | `int8` | `bitsandbytes` | ... | auto): the weight quantization method (§3).
-- **`--kv-cache-dtype`** (`auto` | `fp8_e5m2` | `fp8_e4m3`): KV cache precision (§15).
-- **`--dtype`** (`auto` | `bfloat16` | `float16`): the compute dtype for unquantized parts.
-- **`--load-format`** (`auto` | `safetensors` | `pt` | `gguf` | ...): checkpoint format (§4).
-- **`--max-model-len`**, **`--rope-scaling`**: context length and RoPE extension (File 02 §5.2) — must match the checkpoint.
-- **`--speculative-model`**, **`--num-speculative-tokens`**: speculative decoding (§8, File 12).
-- **`--enable-lora`**, **`--max-loras`**, **`--max-lora-rank`**: multi-LoRA (§14, File 18).
-
-Common pitfalls:
-- **Quantization-group / TP-degree mismatch:** the group size must align with the TP partition (File 05 §19), or loading errors.
-- **RoPE-scaling mismatch:** wrong `rope_scaling` silently degrades long-context quality (File 02 §5.2, §FAQ).
-- **Backend / block-size mismatch:** the attention backend's page size must match `--block-size` (File 03 §13).
-- **tie_word_embeddings ignored:** loading duplicate or mismatched LM-head weights (File 02 §14.3).
-- **GGUF dequant memory:** loading a GGUF model dequantizes to FP16 on GPU, using *more* memory than the GGUF file size suggests — size the GPU accordingly.
-
-The model-execution layer is where many "the model loads but outputs are wrong" bugs live, almost always traceable to a config mismatch (RoPE, quantization scales, tied embeddings, KV dtype) between what the checkpoint expects and what the engine applies. The discipline is to treat `config.json` as the contract (File 02 §27) and verify the engine honors every field — attention variant, head counts, RoPE scaling, vocabulary, tying, and quantization scheme — before trusting the outputs.
-
----
-
-## 17. Fused Kernels in the Forward Pass
-
-vLLM's model layers use fused kernels (File 02 §13, §24; File 10) to minimize HBM round-trips, and the model module must wire its forward pass to use them:
-
-- **Fused QKV projection:** the separate Q, K, V projections are combined into one matmul (`W_QKV` stacked) so a single GEMM produces all three, with the column-parallel split (File 05 §2.2) applied to the fused weight. The checkpoint's separate `q_proj`, `k_proj`, `v_proj` are merged into one parameter at load time (a `load_weights` responsibility, §5).
-- **Fused gate/up projection:** SwiGLU's gate and up projections are stacked into one matmul, with the SiLU⊙multiply fused afterward (`act(gate) ⊙ up` in one kernel).
-- **Fused RoPE:** the rotary embedding is applied inside or immediately after the QKV kernel, avoiding a separate pass over Q and K.
-- **Fused RMSNorm + residual:** the normalization and the residual add are fused with adjacent matmuls (File 02 §13.2).
-
-These fusions are why the model module's `load_weights` must handle parameter *repacking* — the checkpoint stores `q_proj`, `k_proj`, `v_proj`, `gate_proj`, `up_proj` separately, but vLLM packs them into fused `qkv_proj` and `gate_up_proj` tensors for the fused kernels. The weight-name mapping in `load_weights` does this repacking while also applying the TP sharding. A bug here (wrong packing order, wrong shard slice) produces a model that loads without error but generates garbage — one of the trickier model-porting failure modes.
-
-### 17.1 A worked weight-mapping example
-
-For a LLaMA layer, the checkpoint has (per layer) `self_attn.{q,k,v,o}_proj.weight` and `mlp.{gate,up,down}_proj.weight`. vLLM's LLaMA module maps these to its fused, sharded parameters:
+If no kernel on your GPU can run the requested *activation* format, vLLM by default falls back to a weight-only kernel. An NVFP4 W4A4 checkpoint on an H100 runs as W4A16. The output is correct, often even slightly more accurate, but the compute speedup is missing. The log contains a line such as:
 
 ```
-q_proj, k_proj, v_proj   →  qkv_proj  (concatenated on output dim, column-parallel sharded)
-gate_proj, up_proj       →  gate_up_proj (concatenated, column-parallel sharded)
-o_proj                   →  o_proj (row-parallel sharded)
-down_proj                →  down_proj (row-parallel sharded)
+MarlinExperts runs QuantKey(...) activations as unquantized.
+Set VLLM_STRICT_QUANT_SCHEME=1 to forbid this fallback.
 ```
 
-For GQA, the QKV concatenation accounts for the different number of K/V heads vs Q heads (the K and V slices are smaller), and the column-parallel sharding must keep each rank's Q heads aligned with its K/V heads (File 05 §2.3). The `load_weights` method iterates the checkpoint tensors, identifies which fused parameter and which shard slice each belongs to, and copies accordingly. This mapping is the bulk of what writing a new model module entails (§5) — the forward pass mostly reuses vLLM's primitives, but the weight names and packing are model-specific and must be exactly right.
+Set the variable in performance tests, so that you never compare two schemes that secretly ran the same kernel.
+
+### 6.2 What speedup to expect
+
+Two ceilings apply, one for each phase.
+
+- **Decode at small batches** is limited by reading weights. Going from BF16 to FP8 halves that part, and FP4 halves it again. The rest of the step (KV reads, communication, launches) does not shrink.
+- **Prefill and large batches** are limited by compute. FP8 doubles the rate on Hopper. FP4 doubles it again on Blackwell. W4A16 changes nothing here and can cost a few percent for unpacking.
+
+A worked case with LLaMA-3 70B on four H100s, 200 requests with 2K tokens each, using the numbers of File 04 §11: weights take 10.4 ms per step in BF16 and 5.2 ms in FP8, KV reads take 9.6 ms, and fixed costs 3 ms. The decode step falls from 23 to 18 ms, a gain of 28% rather than 100%. Add an FP8 KV cache, and it falls to 13 ms, a total gain of 77%. *Measure the whole step and find the largest term before you choose a format.*
+
+### 6.3 Memory arithmetic
+
+Formats differ from their nominal bit count, because scales and zero points take space too:
+
+| Format | Bits per weight, including scales | 70B dense | 671B MoE (experts only quantized) |
+|---|---|---|---|
+| BF16 | 16 | 140 GB | 1,342 GB |
+| FP8, per-channel scales | 8.0 | 70 GB | ≈ 680 GB |
+| INT4, groups of 128, FP16 scale | 4.1 | 36 GB | ≈ 350 GB |
+| NVFP4, blocks of 16, FP8 scale | 4.5 | 39 GB | ≈ 385 GB |
+| MXFP4, blocks of 32, 8-bit exponent | 4.25 | 37 GB | ≈ 365 GB |
+
+In real checkpoints the total is a little higher, because embeddings, the LM head, routers, and norms stay in 16 bits. For the 70B model those add about 4 GB. For small models with large vocabularies the exceptions matter much more: a 1B model with 256K tokens and `d_model = 1,152` has 0.6 GB in its embedding table alone, so "4-bit" quantization of the rest shrinks the model by far less than a factor of four.
+
+The memory freed goes to the KV cache. Moving the 70B model on four H100s from FP8 to INT4 frees 8.5 GB per GPU, which holds about 100,000 more tokens. Compare this with quantizing the KV cache to FP8, which adds 700,000 tokens for the same deployment (File 03 §15). For dense models at high concurrency, cache precision is often the better place to start.
+
+### 6.4 Quality checks
+
+FP8 is close to lossless for most models. INT4 and FP4 weights cost a little on general benchmarks and more on the hardest reasoning and coding tasks. Test on *your* task with enough samples to see a difference of one or two percent, look at long outputs, where small errors have time to accumulate, and test tool calls and structured output, where one wrong token breaks everything.
 
 ---
 
-## 18. Closing
+## 7. KV Cache Precision
 
-The model-execution layer is the concrete realization of everything the earlier files specified abstractly: the architecture's contract (File 02) instantiated as parallel/paged/quantized/fused layers, addressing the block pool (File 03) via attention metadata, sharded across GPUs (File 05), driven by the scheduler's per-step plan (File 04). Quantization changes which models fit which hardware; the architecture registry makes broad model support tractable; MoE, MLA, speculative decoding, LoRA, and VLMs are the specializations that require engine-side code beyond the generic transformer path. The recurring engineering theme is *fusion and correctness*: fuse operations to cut HBM traffic (the bandwidth bottleneck of decode), and honor the config contract exactly (the source of most silent-wrong-output bugs). With the engine's compute layer understood, File 07 turns to the serving surface — the async engine, the OpenAI-compatible API, streaming, metrics, and deployment — that exposes this machinery to clients, and File 10 to the kernels that make each operation hit the hardware roofline.
+The KV cache has its own dtype, `--kv-cache-dtype`, independent of the weights:
 
+- `auto`: the model's activation type, normally BF16. Some DSA models default to FP8.
+- `fp8` (= `fp8_e4m3`) and `fp8_e5m2`: half the size. Scales come from the checkpoint if it was calibrated, per tensor or per head, and otherwise default to 1.0.
+- `nvfp4_swa_fp8` and variants: full-attention layers in FP4, sliding-window layers in FP8.
+
+Sensitive layers can be excluded with `--kv-cache-dtype-skip-layers`, by index or by type.
+
+With an FP8 cache, older kernels converted values back to BF16 before attention, so that only memory and bandwidth were saved. Recent FlashAttention kernels multiply in FP8 as well. Which path is used depends on the backend, as shown in the log.
+
+---
+
+## 8. MoE Execution
+
+### 8.1 A modular pipeline
+
+An MoE layer consists of stages: route, optionally send tokens to other GPUs, run experts, send results back, and combine. vLLM builds it from interchangeable parts. A **prepare/finalize** object handles communication (File 05 §12), and an **experts** object runs the grouped GEMM. The runner selects a compatible pair for the hardware, quantization, and parallel layout. *Megakernels* that do everything in one GPU kernel replace both.
+
+### 8.2 The grouped GEMM
+
+Tokens arrive in arbitrary order, each with `k` experts. The kernel sorts token-expert pairs by expert, pads each group to a block size, and processes all groups in one launch, where every thread block works on one tile of one expert. Two input formats exist: *contiguous* (all groups packed, sizes vary, good for prefill) and *batched* or *masked* (a fixed area per expert, partly empty, which suits CUDA graphs and decode).
+
+### 8.3 Offloading experts
+
+If experts do not fit, some can stay in host memory. *Expert substitution* replaces a missing expert temporarily with a similar one that is on the GPU, and SGLang has *paged experts*. These methods trade quality or speed for capacity and are meant for small machines.
+
+---
+
+## 9. MLA and Sparse Attention
+
+For DeepSeek-style models, the attention module works on latents. vLLM absorbs `W_UK` into the query projection and `W_UV` into the output path (File 02 §2.4), and the cache stores the 512 latent values and 32 rotary ones per token.
+
+Prefill and decode use different kernels. With thousands of query tokens, it is faster to expand K and V once and run ordinary attention. With one query token, attention in latent space reads far less. Backends such as `FLASHINFER_MLA` and `FLASHMLA` implement the latter, and a wrapper chooses per step.
+
+Models with DSA add an *indexer*, its own small cache, and a top-k selection ahead of attention. The corresponding backends have `SPARSE` in their names. **IndexCache** lets several layers share one selection. File 15 covers the mathematics, and File 10 the kernels.
+
+---
+
+## 10. Speculative Decoding in the Runner
+
+The runner owns the drafter: a separate model, MTP layers, an EAGLE head, or an n-gram table. After each target step it proposes tokens for the next, and those are verified together with the next real token. Everything stays on the GPU, and where shapes allow, the draft steps are captured in a CUDA graph.
+
+Configuration is one JSON object:
+
+```
+vllm serve <model> --speculative-config '{"method": "eagle3", "model": "<draft>", "num_speculative_tokens": 3}'
+```
+
+The older separate flags (`--speculative-model`, `--num-speculative-tokens`) are gone. File 12 has the methods and guidance on when they help.
+
+---
+
+## 11. Loading Weights
+
+### 11.1 The normal path
+
+1. Read `config.json`, and find the model class.
+2. Create the model with empty parameters, sharded for this rank's TP, PP, and EP position.
+3. Iterate over the checkpoint's tensors. Each layer's loader copies its slice, fuses Q, K, and V, stacks experts, and skips what belongs elsewhere.
+4. Let each quantization method post-process its weights, for example by repacking for Marlin.
+
+### 11.2 Load formats
+
+| `--load-format` | Use |
+|---|---|
+| `auto`, `safetensors` | Default |
+| `runai_streamer` | Parallel streaming from object storage or fast disks |
+| `fastsafetensors`, `instanttensor` | Direct loading to GPU memory from NVMe or RDMA storage |
+| `sharded_state` | One pre-sharded file per rank |
+| `tensorizer` | Serialized with CoreWeave's Tensorizer |
+| `modelexpress`, `model_share`, `ipc_cache` | From a peer, a shared cache, or another process on the host |
+| `dummy` | Random weights, for performance tests |
+
+`dummy` is underrated. It allows you to test a layout, memory use, and speed of a 1T model without downloading a terabyte.
+
+### 11.3 Sleep mode and weight updates
+
+For reinforcement learning and for sharing GPUs between models, a running engine can release memory without exiting. **Sleep level 1** moves the weights to host memory and drops the KV cache. **Level 2** drops both, when new weights will be sent anyway. Waking up takes seconds rather than minutes, since compilation results and CUDA graphs survive. A weight-transfer interface accepts new weights from a trainer over NCCL, RDMA, or shared memory.
+
+---
+
+## 12. Model Support
+
+### 12.1 The registry
+
+`config.json` names an architecture, for example `Qwen3MoeForCausalLM`. A registry maps it to a class in `vllm/model_executor/models/` or, for newer large models, a package in `vllm/models/`. More than 200 architectures are registered: dense and MoE decoders, hybrid and recurrent models, vision-language, audio, and omni models, embedding and reranking models, OCR models, and first block-diffusion language models.
+
+### 12.2 The Transformers backend
+
+If no native implementation exists, vLLM can run the model code from Hugging Face Transformers and replace its attention and linear layers with its own. The documentation states that performance should match a dedicated implementation for compatible models. Use `--model-impl transformers` to force it. This is often the way to serve a new architecture on the day of its release. Models with unusual caches or custom kernels still need a native version.
+
+### 12.3 What a native model implements
+
+A model class defines its layers with vLLM's parallel building blocks, a `forward()` that takes token IDs or embeddings and positions, and a method to load weights. It declares capabilities through interfaces: `SupportsLoRA`, `SupportsMultiModal`, `SupportsPP`, and others. The forward function contains no cache handling and no communication code. Those live in the layers.
+
+### 12.4 Plugins
+
+Models, hardware platforms, KV connectors, and load formats can be registered from outside the repository through Python entry points. Hardware vendors use this for TPUs, Gaudi, Ascend, Spyre, and others, and companies use it for private models. A plugin follows vLLM's internal interfaces, which are not frozen, so pin versions.
+
+---
+
+## 13. Multimodal Models
+
+Image, video, and audio inputs are preprocessed in the API server process and sent to the engine through shared memory. The worker runs the encoder for the items selected by the scheduler, caches the embeddings, and inserts them at the placeholder positions. With `--mm-encoder-tp-mode data` the encoder runs data-parallel over the TP group instead of being split, which the documentation reports as about 10% faster at TP=8 and more for some encoders, since encoders are small and all-reduces hurt them. File 14 covers this area.
+
+---
+
+## 14. LoRA in the Model Layer
+
+Parallel layers are wrapped so that they add `B(Ax)` for each token's adapter. Adapters sit in fixed GPU slots (`--max-loras`), and an index tensor maps each token to its slot, so one batch can mix adapters. File 18 explains the kernels and their cost.
+
+---
+
+## 15. Choosing a Configuration
+
+| Situation | Suggestion |
+|---|---|
+| New model, first contact | Defaults; the lab's own low-precision checkpoint if there is one |
+| H100/H200, dense model | FP8 weights; add an FP8 KV cache if memory is the limit |
+| B200/B300, MoE model | NVFP4 or MXFP4 experts with FP8 attention |
+| A100 or older | W4A16 (AWQ- or GPTQ-style), or INT8 W8A8 for prefill-heavy work |
+| Quality regression suspected | BF16 as the reference; then change weights, activations, and KV dtype one by one |
+| Startup too slow | Persist the compile cache; faster load format; `-O1` while developing |
+| Performance test of a layout | `--load-format dummy`, `VLLM_STRICT_QUANT_SCHEME=1` |
+
+---
+
+## 16. Pitfalls
+
+- **Trusting the scheme name.** A "4-bit" model may run with BF16 activations on your GPU. Read the kernel names in the log.
+- **Comparing outputs token by token.** Any change of kernel, batch size, or TP degree changes rounding. Compare scores on an evaluation set.
+- **Quantizing an already quantized model.** Applying `--quantization fp8` to a native FP4 checkpoint is an error or a loss.
+- **Forgetting the KV cache.** Weight quantization alone often moves the bottleneck to KV reads.
+- **Calibrated KV scales missing.** FP8 KV with default scales works for many models but not for all. Test long contexts in particular.
+- **A stale compile cache.** It is keyed by version and configuration, so this is rare, but if behavior is inexplicable after local code changes, clear `VLLM_CACHE_ROOT`.
+- **Old flags.** `--rope-scaling` became `--hf-overrides`; `--speculative-model` became `--speculative-config`; `VLLM_ATTENTION_BACKEND` became `--attention-backend`.
+
+---
+
+## 17. A Worked Forward Pass
+
+One decode step on LLaMA-3 70B FP8, TP=4, with 200 requests, using a full CUDA graph:
+
+1. The worker reads 200 token counts and 3 new block IDs from shared memory, and stages 3 writes.
+2. GPU kernels apply the writes, gather `input_ids` from the previous step's samples, compute positions and slot mappings, and gather 200 block-table rows. The token count is padded to the next captured size, for example 208.
+3. One call replays the graph: 80 layers, each with fused all-reduce and normalization, FP8 GEMMs, paged attention, and an activation fused with quantization. A few hundred kernels run without any CPU involvement.
+4. The LM head computes the logits of 200 rows on each rank's quarter of the vocabulary. The ranks exchange rows, so that each samples 50 requests, and then share the 200 token IDs.
+5. The IDs stay on the GPU for the next step. A copy starts toward the CPU, and the next step has already been queued.
+
+The CPU touched a few hundred bytes. Everything else was decided by the GPU from state that it already had. That is the common thread of this file: keep state on the device, send differences, and let compiled graphs do the rest.
+
+---
+
+## 18. Source Pointers
+
+- `vllm/v1/worker/gpu/`: `model_runner.py`, `input_batch.py`, `block_table.py`, `states.py`, `buffer_utils.py`, `sample/`, `cudagraph_utils.py`.
+- `vllm/model_executor/layers/`: `linear.py`, `fused_moe/`, `quantization/`, `attention/`.
+- `vllm/model_executor/models/registry.py`, `vllm/model_executor/model_loader/`, `vllm/compilation/`.
+- vLLM documentation: `docs/design/model_runner_v2.md`, `fusions.md`, `optimization_levels.md`, `cuda_graphs.md`, `moe_kernel_features.md`; `docs/features/quantization/`; `docs/models/supported_models.md`.
+- In this database: File 02 for quantization theory, File 05 for communication, File 10 for kernels, File 12 for speculation.
