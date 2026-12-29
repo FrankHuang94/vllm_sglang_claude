@@ -4,7 +4,7 @@ A technical reference on the two leading open-source LLM inference engines, vLLM
 
 - **20 files, about 156,000 words.** Nine primary files (⭐) treat their subject in full depth, with at least 12,000 words each.
 - **State of knowledge:** 29 December 2026, checked against vLLM 0.36.0 and SGLang 1.0.1. Each file names its own reference versions in its header.
-- **中文版：** a Simplified Chinese translation for reference is in [`zh-CN/`](zh-CN/README.md), and a print edition is [`zh-CN/vllm_sglang_zh-CN.pdf`](zh-CN/vllm_sglang_zh-CN.pdf). The English files are authoritative.
+- **中文版：** a Simplified Chinese translation for reference is in [`zh-CN/`](zh-CN/README.md), and a print edition is [`zh-CN/vllm_sglang_zh-CN.pdf`](zh-CN/vllm_sglang_zh-CN.pdf). To learn the subject quickly, start with the 50-page Chinese executive overview: [`zh-CN/vllm_sglang_executive_overview_zh-CN.pdf`](zh-CN/vllm_sglang_executive_overview_zh-CN.pdf). The English files are authoritative.
 
 ---
 

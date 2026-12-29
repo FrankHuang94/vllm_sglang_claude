@@ -36,3 +36,4 @@ DONE | README.md | 2128 words | zh-CN: yes
 - vLLM governance corrected (PyTorch Foundation); companies behind both engines added.
 - New: a runnable server simulator (File 11), simulations of disaggregation (File 15), adapter routing (File 18), and autoscaling (File 19).
 - New: Simplified Chinese reference translation in zh-CN/ and a print PDF.
+- New: 50-page Chinese executive overview (zh-CN/vllm_sglang_executive_overview_zh-CN.pdf), source in zh-CN/print/overview/.

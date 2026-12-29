@@ -2,7 +2,9 @@
 
 > **说明：** 本目录是英文资料库的简体中文译文，**仅供参考**，内容以上级目录中的英文版为准。各篇文件名与英文版相同，章节编号一一对应，因此“第 03 篇 §8”在两种语言中指同一位置。
 >
-> **印刷版：** [`vllm_sglang_zh-CN.pdf`](vllm_sglang_zh-CN.pdf)（A4 双面排版，约 300 页，含封面、目录、页眉页码和书签）。修改译文后可用 `print/build.py` 重新生成。
+> **印刷版：** [`vllm_sglang_zh-CN.pdf`](vllm_sglang_zh-CN.pdf)（A4 双面排版，约 300 页，含封面、目录、页眉页码和书签）。修改译文后可用 `print/build.py` 重新生成（速览加 `--overview`）。
+>
+> **高管速览：** [`vllm_sglang_executive_overview_zh-CN.pdf`](vllm_sglang_executive_overview_zh-CN.pdf)（约 50 页）用图和关键数字概括全库，适合快速掌握，每个主题都注明全书的章节和页码。
 >
 > **知识截止：** 2026 年 12 月 29 日，核对版本为 vLLM 0.36.0 与 SGLang 1.0.1。
 
