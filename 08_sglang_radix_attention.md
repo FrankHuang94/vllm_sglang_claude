@@ -985,6 +985,8 @@ Prefill work fell from 59% of all prompt tokens to 9%, a factor of more than six
 
 **Can I pin a system prompt?** Not permanently. If it is used regularly, LRU keeps it. Otherwise give its requests a high priority with the `priority` eviction policy, keep a session open, or send a small request from time to time.
 
+**How do I benchmark without the cache distorting the result?** Decide first what you want to know. For raw prefill speed, use random prompts, or start with `--disable-radix-cache`. For realistic performance, replay real traffic and keep the cache on, but call `/flush_cache` between runs, so that the second run does not profit from the first. A benchmark that sends the same synthetic prompts twice measures nothing but the cache, and reports a time to first token that no user will ever see.
+
 **Which is better for agents, SGLang or vLLM?** Both cache well. SGLang has more policies for sessions and tail latency and an integrated storage hierarchy. vLLM has a wider choice of connectors and a simpler core. Test with recorded agent traffic, *including the pauses between turns*, because those decide which content survives.
 
 ---
