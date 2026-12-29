@@ -309,6 +309,7 @@ docker run --gpus all --ipc=host -p 8000:8000 \
 - One pod per replica. For models that span nodes, use a LeaderWorkerSet.
 - Request *whole* CPU cores: at least two plus one per GPU, more for multimodal traffic.
 - Mount an `emptyDir` with `medium: Memory` at `/dev/shm`.
+- Spread replicas over nodes and zones, so that one failure does not remove all of them.
 - Keep weights on node-local disks or a fast shared cache. Downloading from the internet at every start is slow and will fail one day.
 - Startup, readiness, and liveness probes as in §10.
 - Scale on queue length or on tokens waiting, not on GPU utilization, which is close to 100% as soon as there is any traffic (File 19).

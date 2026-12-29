@@ -1,677 +1,1023 @@
 # SGLang RadixAttention — Algorithm, Data Structures, and Implementation
 
-> **PRIMARY reference file.** RadixAttention is SGLang's foundational contribution: automatic, fine-grained KV cache reuse across requests using a radix tree keyed on token sequences. This file derives the multi-call problem it solves, the radix-tree data structure and its operations, the RadixAttention algorithm, SGLang's KV block management, the scheduler integration, the XGrammar structured-output engine, and the SGLang frontend DSL. Paper: Zheng et al., *"SGLang: Efficient Execution of Structured Language Model Programs"* (arXiv 2312.07104). Prerequisites: File 02 (architecture), File 03 (PagedAttention and vLLM's hash-based prefix caching, the natural comparison point).
+> **Audience & scope:** This is a PRIMARY reference file. It covers SGLang's prefix cache from the original radix tree to the unified tree, hierarchical cache, and shared memory arena of version 1.0; the scheduling that builds on it; structured output with XGrammar; and the frontend language that motivated the design.
+>
+> **Checked against:** SGLang 1.0.1 source (`python/sglang/srt/mem_cache/`, `managers/schedule_policies/`, `constrained/`, `sglang/lang/`). Last revised 2026-12-29.
 
 ---
 
 ## Table of Contents
 
-1. The Multi-Call Problem
-2. Why Prefix Reuse Is the Central Opportunity
-3. The Radix Tree Data Structure
-4. Radix Tree Operations: Insert, Match, Evict
-5. The RadixAttention Algorithm
-6. Multiple Sessions and Tree-Structured Sharing
-7. Fork and Join
-8. RadixAttention vs Hash-Based Prefix Caching
-9. SGLang KV Cache Block Management
-10. The SGLang Scheduler and RadixAttention
-11. XGrammar — Structured Output Engine
-12. The SGLang Frontend Language
+- 1. The Multi-Call Problem
+- 2. Radix Trees
+- 3. The Tree in Code
+- 4. Matching a Prefix
+- 5. Inserting
+- 6. Locking and Eviction
+- 7. A Request's Life With the Cache
+- 8. A Worked Trace
+- 9. Pages
+- 10. Namespaces: LoRA, Images, and Salts
+- 11. Cache-Aware Scheduling
+- 12. Starvation and Its Remedies
+- 13. Eviction Policies
+- 14. Sessions
+- 15. The Unified Radix Cache
+- 16. Prefix Caching for Recurrent Layers
+- 17. Unified Memory: One Arena for Everything
+- 18. HiCache: Three Levels
+- 19. HiCache: Prefetching and Writing
+- 20. When HiCache Pays Off
+- 21. Parallelism
+- 22. The Router
+- 23. With Disaggregation and Speculation
+- 24. Structured Output: the Problem
+- 25. From Regular Expressions to Pushdown Automata
+- 26. XGrammar
+- 27. A Worked Example
+- 28. Grammars in the Runtime
+- 29. Backends Compared
+- 30. Practical Advice for Schemas
+- 31. The Frontend Language
+- 32. Program Patterns and Their Sharing
+- 33. Two Worked Estimates
+- 34. Radix Tree or Hash Table?
+- 35. Overhead
+- 36. Observability
+- 37. Tuning
+- 38. Pitfalls and Correctness
+- 39. Configuration Reference
+- 40. Frequently Asked Questions
+- 41. Results and History
+- 42. Key Takeaways
+- 43. Source Pointers
 
 ---
 
 ## 1. The Multi-Call Problem
 
-vLLM and most serving engines were designed around *independent, single-call* requests: a prompt comes in, a completion goes out. But a large and growing fraction of real LLM usage is *multi-call programs* that make several LLM calls sharing context:
+A chat message is one request. An *application* is many. An agent calls the model, runs a tool, and calls it again with everything so far plus the result. A retrieval pipeline puts the same instructions in front of different documents. An evaluation sends the same few-shot examples ten thousand times. A tree search explores twenty continuations of one state.
 
-- **Multi-turn chat:** each turn resends the system prompt + the entire conversation history; only the newest user message is new.
-- **Few-shot prompting:** every request shares the same (often long) set of few-shot examples, differing only in the final query.
-- **Chain-of-thought / agentic programs:** a program calls the LLM multiple times, each call building on the previous output (reasoning steps, tool-use loops).
-- **RAG (retrieval-augmented generation):** many queries share the same system prompt and, often, the same retrieved documents.
-- **Tree-of-thought / parallel exploration:** a program forks multiple continuations from a common context, explores each, and selects the best — the shared root context is identical across branches.
-- **Self-consistency / best-of-N:** generate N independent completions from the same prompt and aggregate.
+Between these calls, most tokens repeat. The SGLang paper (Zheng et al., arXiv 2312.07104, NeurIPS 2024) made this its starting point. A serving engine that treats requests as independent throws away the KV cache of every finished request and computes it again a moment later.
 
-In all of these, **large spans of tokens are shared across calls**, and the KV cache for those shared spans is identical. The naive approach — treat each call as independent and recompute everything — wastes enormous compute and memory recomputing KV that was just computed moments ago for the same tokens.
+The arithmetic is simple. Take 1,000 requests with a shared 2,048-token system prompt and 50 individual tokens each:
 
-SGLang was designed *from the start* around this multi-call structure: its frontend DSL (§12) lets programs express these patterns explicitly, and its backend (RadixAttention) automatically reuses the shared KV. This program-level view is the deepest difference between SGLang and vLLM (which sees only independent requests, File 04 §24).
+```
+without reuse:  1,000 · 2,098          = 2,098,000 prompt tokens computed
+with reuse:     2,048 + 1,000 · 50     =    52,048 prompt tokens computed    (40× fewer)
+```
 
----
-
-## 2. Why Prefix Reuse Is the Central Opportunity
-
-Quantify the opportunity. Consider a 2,048-token system prompt + few-shot examples, followed by a 50-token user query, served to 1,000 requests.
-
-**Without prefix reuse:** each request prefills all `2048 + 50 = 2098` tokens. Total prefill ≈ `1000 × 2098 ≈ 2.1M` token-computations. And each request holds its own copy of the 2,048-token prefix KV in memory.
-
-**With prefix reuse:** the 2,048-token prefix is computed *once* and its KV cached. Each request reuses that cached KV and prefills only its 50-token suffix. Total prefill ≈ `2048 + 1000 × 50 ≈ 52K` token-computations — a **~40× reduction**. And the prefix KV is stored once (shared), not 1,000 times — a massive memory saving that translates into far higher concurrency (File 01 §4, File 03 §31).
-
-For prefix-heavy workloads this is the single largest available optimization, dwarfing most kernel-level tuning. The questions are *how* to detect and reuse shared prefixes (a), at what granularity (b), and how to handle the *tree-structured* sharing that arises when many sessions diverge at different points (c). vLLM's hash-based APC (File 03 §6) answers (a) and (b) at block granularity for linear prefixes. RadixAttention answers all three at *token* granularity with a *tree* structure — which is what makes it more powerful for complex multi-session workloads.
+Manual solutions existed: some engines let users register a prefix or keep a session open. They require the application to know what will be shared, and they fail for the interesting patterns, such as branches, partial overlaps, and sharing between users who do not know about each other. RadixAttention finds sharing automatically, for any pattern, with no hints.
 
 ---
 
-## 3. The Radix Tree Data Structure
+## 2. Radix Trees
 
-RadixAttention's core is a **radix tree** (a compressed trie) whose paths represent cached token sequences and whose nodes hold the corresponding KV cache.
+### 2.1 From trie to radix tree
 
-### 3.1 Trie → radix tree
+A **trie** stores sequences by their prefixes: one edge per token, and sequences that begin alike share a path. For token sequences of length 100,000 this would mean 100,000 nodes. A **radix tree** merges chains without branches into single edges that carry a *run* of tokens. The number of nodes then depends on how many times sequences diverge, not on how long they are.
 
-A plain trie has one node per token, so a 2,048-token prefix is a 2,048-node chain — wasteful. A **radix tree** (compressed trie / Patricia trie) collapses each chain of single-child nodes into one node whose edge is labeled with the whole token *sequence*. So an unbranched 2,048-token prefix is a single node with a 2,048-token edge label, splitting into children only where different sessions diverge. This compression is what makes the tree compact (proportional to the number of distinct branches, not total tokens) and the operations efficient.
+```
+Sequences:  S+A+x,  S+A+y,  S+B          (S, A, B, x, y are runs of tokens)
 
-### 3.2 Node structure
+            root
+             │ S
+             ●
+          A ╱ ╲ B
+           ●   ●
+        x ╱ ╲ y
+         ●   ●
+```
 
-A `RadixNode` (conceptually) holds:
+### 2.2 Why it fits a KV cache
 
-- **`children: Dict[token, RadixNode]`** — keyed by the first token of each child's edge, so a lookup can pick the right child in O(1).
-- **`parent: RadixNode`** — for upward traversal during eviction.
-- **`key: List[token]`** — the token sequence on the edge from the parent to this node (the compressed segment).
-- **`value: KV blocks`** — the physical KV cache for the tokens on this edge (the K/V computed for those positions).
-- **`ref_count: int`** — how many active requests are currently using this node's KV (for safe eviction).
-- **`last_access_time`** — for LRU eviction.
-- **`lock` / pinned flag** — prevents eviction while a request is actively using the node.
+The KV entries of a token depend on that token and all tokens before it. A path from the root determines exactly such a history. So each edge can own the KV entries for its run of tokens, and any two requests whose histories agree up to some point can use the same entries up to that point. The tree is not merely an index of the cache. Its structure is the *sharing structure* of the workload, and this makes it useful for more than lookup:
 
-A path from the root to any node spells out a token sequence, and the concatenated `value` KV blocks along that path are the KV cache for that sequence. The tree thus represents *all* cached prefixes across all sessions simultaneously, with shared prefixes physically shared (one node, referenced by many sessions).
+- **Scheduling:** requests that sit deeper in the tree need less work.
+- **Eviction:** leaves can be dropped without breaking anything else.
+- **Protection:** locking a node protects its whole history.
 
-### 3.3 Why a tree (not a hash map)
-
-vLLM's APC uses a hash map (prefix hash → blocks), which efficiently matches a *linear* prefix but doesn't represent the *relationships* between prefixes. The radix tree explicitly encodes the branching structure: when session A and session B share a 2,048-token prefix then diverge, the tree has one node for the shared prefix and two child branches — the sharing is structural and automatic. This matters for tree-of-thought (many branches from one root), multi-turn chat (each turn extends a path), and any workload where the set of cached sequences has a natural tree structure (which is most multi-call workloads). The tree also supports *partial* (token-granularity) matching naturally — a new sequence matches down the tree token by token, splitting an edge if it diverges mid-segment (§4).
-
----
-
-## 4. Radix Tree Operations: Insert, Match, Evict
-
-### 4.1 Longest-prefix match
-
-`match_prefix(token_sequence) → (matched_length, kv_blocks, node)`: starting at the root, greedily follow the tree matching the input tokens. At each node, look up the child keyed by the next token; if found, match along that child's edge label as far as the tokens agree. The match ends when the tokens diverge from an edge or no matching child exists. Return the length matched, the KV blocks along the matched path, and the node reached. Complexity: **O(matched_prefix_length)** — proportional to how much matched, not the tree size. This is the operation run for every incoming request to find its reusable prefix.
-
-### 4.2 Insert (with edge splitting)
-
-After a request computes KV for its (previously uncached) suffix, that KV is inserted into the tree so future requests can reuse it. `insert(token_sequence, kv_blocks)`: traverse as in match; when the tokens diverge mid-edge, **split** that edge — create an intermediate node at the divergence point (the existing node's KV is split between the new intermediate node and the remainder), then attach the new branch. Edge splitting is what enables token-granularity sharing: if a new sequence shares the first 1,000 tokens of an existing 2,048-token edge then diverges, the edge splits at token 1,000, the shared 1,000-token prefix becomes a parent node (shared), and the two divergent tails become children. Complexity: O(inserted_length).
-
-### 4.3 Eviction
-
-When the KV pool is full and new allocation is needed, evict cached KV. RadixAttention uses **LRU eviction on the tree**:
-
-- Evict the node with the smallest `last_access_time` (least recently used).
-- **Cannot evict locked/in-use nodes** (`ref_count > 0` or pinned) — a node whose KV an active request is reading must not be reclaimed.
-- **Evict leaf nodes first:** leaves are the least-shared (deepest, most-specific) KV; interior nodes are shared by more sessions and should be retained longer. Eviction propagates upward only when all of a node's children are evicted (an interior node becomes a leaf once its children are gone, then is itself eligible).
-- Eviction frees the node's KV blocks back to the pool (File 03's block allocator analog, §9).
-
-This LRU-leaf-first policy keeps the *hot, shared* prefixes (system prompts, common few-shot sets — high in the tree, frequently accessed) resident while reclaiming *cold, specific* tails. It is the tree-structured generalization of vLLM's LRU evictor (File 03 §25.3), exploiting the tree to evict the least valuable (most specific) KV first.
+A hash table of blocks (vLLM's design, File 03) answers only the first question a cache must answer: "is this prefix present?"
 
 ---
 
-## 5. The RadixAttention Algorithm
+## 3. The Tree in Code
 
-Putting the operations together, RadixAttention augments generation with automatic cache reuse:
+### 3.1 The node
 
-1. **On each request (or LLM call within a program):** run `match_prefix` on the request's tokens against the radix tree. This returns the matched prefix length `p` and its cached KV blocks.
-2. **Reuse:** the first `p` tokens need no computation — their KV is the matched cached blocks. Increment the matched nodes' `ref_count` (and lock them) so they aren't evicted while this request uses them. The request's `num_computed_tokens` starts at `p` (File 02 §19).
-3. **Compute the suffix:** prefill only the tokens after position `p` (the non-cached suffix), attending over the cached prefix KV plus the new suffix KV. This is the work saved — only the suffix is computed.
-4. **Insert:** after computing the suffix KV, `insert` it into the tree so subsequent requests sharing this (now longer) prefix can reuse it.
-5. **Generate:** continue autoregressive decoding, appending each new token's KV to the tree (extending the request's path).
-6. **On completion:** decrement the `ref_count` of the nodes the request used (unlock them), making them eligible for eviction once no active request needs them.
+The basic implementation is `RadixCache` in `srt/mem_cache/radix_cache.py`. A node holds:
 
-The elegance is that this is *automatic* — no explicit cache API. Every request's tokens are matched against the tree; whatever prefix is already cached is reused; whatever is new is computed and added. Multi-turn chat, few-shot, RAG, and tree-of-thought all benefit without any workload-specific code, because they all produce token sequences with shared prefixes that the tree naturally captures.
+```python
+class TreeNode:
+    children: dict              # first page of the child's key → child node
+    parent: TreeNode
+    key: RadixKey               # the run of token IDs on the edge from the parent
+    value: Tensor | None        # KV slot indices, one per token
+    lock_ref: int               # number of active requests using this node
+    last_access_time: float
+    hit_count: int
+    priority: int
+    hash_value: list[str]       # per-page hashes, for external storage and events
+```
 
----
+`value` is a tensor of *indices* into the KV pool. The tree lives entirely in CPU memory and never touches KV data. Copying, splitting, and freeing work on small integer arrays.
 
-## 6. Multiple Sessions and Tree-Structured Sharing
+### 3.2 The pools underneath
 
-The power of the radix tree shows when many concurrent sessions share prefixes in complex ways.
+Two tables connect requests to GPU memory:
 
-Consider a server handling: 100 chat sessions all sharing a common system prompt, where each session has its own conversation history; plus a few-shot classification workload sharing a different prompt; plus a tree-of-thought program forking 8 branches from one context. The radix tree represents *all* of this in one structure:
+- **`req_to_token`**, a table on the GPU with one row per running request: position → KV slot index. It plays the role of a block table, with one entry per token.
+- **The token-to-KV pool**, the actual K and V tensors, and an **allocator** that hands out free slots in units of pages.
 
-- The common system prompt is a single high node, referenced (ref_count) by all 100 chat sessions.
-- Each chat session is a distinct path branching off the system-prompt node, extended turn by turn.
-- The few-shot prompt is a separate high node with its own subtree.
-- The tree-of-thought root is a node with 8 child branches, each an explored continuation.
+When a request starts with a cached prefix, the indices found in the tree are written into the first part of its row. New tokens get new slots after that. The attention kernel reads the row and cannot tell the difference.
 
-Every shared span is physically stored once and referenced by all sessions that share it, via reference counting. A session's KV is the path from root to its current leaf; sessions sharing a prefix share the upper portion of their paths. This is fundamentally a *trie across all concurrent sessions' token sequences*, with the KV cache attached to the edges. No hash-based scheme represents this as naturally — the tree *is* the sharing structure, making both lookup (longest-prefix-match) and eviction (leaf-first LRU) operate directly on the actual sharing relationships.
+### 3.3 Ownership
 
-### 6.1 The multi-turn chat case, traced
+At any moment, a KV slot belongs to exactly one of three parties: the free list, a running request, or the tree. Every correctness question about the cache comes down to moving slots between them without losing any or freeing any twice:
 
-A chat session over the radix tree:
-
-- **Turn 1:** system prompt (512 tok) + user Q1 (40 tok). `match_prefix` finds the system prompt already cached (shared with other sessions) → reuse 512 tokens, compute only Q1's 40. Generate A1 (100 tok), inserting Q1+A1 as a branch off the system-prompt node. The session's path is now `[system] → [Q1 A1]`.
-- **Turn 2:** the client resends system + Q1 + A1 + Q2. `match_prefix` matches the full `[system][Q1 A1]` path (cached from turn 1) → reuse 652 tokens, compute only Q2. The conversation's KV is reused, not recomputed.
-- **Turn N:** each turn matches the entire prior conversation path and computes only the new turn. The per-turn cost is `O(new turn)`, not `O(conversation length)` — the difference between a chat app that stays fast and one that slows every turn (File 03 §25.4 shows vLLM's APC achieving the same for linear histories; RadixAttention additionally handles *branching* conversations, e.g. regenerating a turn creates a branch, naturally).
-
----
-
-## 7. Fork and Join
-
-SGLang's frontend (§12) exposes `fork` and `join` primitives for parallel exploration, and RadixAttention makes them cheap.
-
-- **`fork(session, n)`:** create `n` child sessions branching from the current point. Each child shares the parent's entire KV path (the tree node is referenced by all `n` children, ref_count += n) — **copy-on-write semantics**: no KV is copied at fork, only the block-table references. The children diverge as they generate, creating `n` branches in the tree (CoW on write, exactly like vLLM's parallel sampling, File 03 §5, but expressed at the program level).
-- **`join`:** the program aggregates results from the branches (in application logic — selecting the best, voting, etc.). Join does *not* merge KV; it merges *results*. The branches' KV is freed (ref_count decremented) when no longer needed.
-
-This makes tree-of-thought, beam-search-like exploration, and self-consistency efficient: the shared root context is computed once and shared across all branches, with only the divergent exploration computed per branch. For an 8-way fork from a 5,000-token context, the 5,000-token root KV is shared (computed once), and only the 8 branches' new tokens are computed — versus 8× recomputation without the tree. The frontend's awareness of the fork structure (§12) lets SGLang schedule the branches efficiently, batching their generation.
+```
+allocate:   free list → request          (new tokens)
+insert:     request   → tree             (tokens become shareable)
+evict:      tree      → free list        (memory needed)
+release:    request   → free list        (duplicates, partial pages)
+```
 
 ---
 
-## 8. RadixAttention vs Hash-Based Prefix Caching
+## 4. Matching a Prefix
 
-A direct comparison with vLLM's Automatic Prefix Caching (File 03 §6):
+`match_prefix(key)` finds the longest cached prefix:
 
-| Dimension | vLLM APC (hash-based) | SGLang RadixAttention |
+1. Truncate the key to a multiple of the page size (§9).
+2. From the root, use the first page of the remaining key to look up a child. No child: stop.
+3. Compare the child's edge with the remaining key. If the whole edge matches, append its value, continue from the child with the rest of the key, and go to step 2.
+4. If only a part matches, **split** the child at that point: a new node takes the common part, and the old node keeps the rest as its child. Append the common part and stop.
+5. Set the access time of every node on the path to now.
+
+The result is the matched length, the slot indices, and the last node.
+
+**Cost.** Comparing tokens costs `O(matched length)`, on arrays that fit into cache lines, and there is one dictionary lookup per node. A 100,000-token match takes tens of microseconds for the comparison. Much more expensive is what Python does around it, and for this reason SGLang now has a tree core written in Rust as an alternative.
+
+**The arrays, concretely.** A node holds the key `[11, 42, 7, 99, 5, 23]` and the value `[804, 805, 806, 960, 961, 962]`: the KV of token 11 sits in slot 804 of the pool, and so on. The jump from 806 to 960 shows that slots need not be contiguous. A new request begins with `[11, 42, 7, 13]`. The comparison finds three equal tokens, and the node is split:
+
+```
+new parent:  key [11, 42, 7]     value [804, 805, 806]
+old node:    key [99, 5, 23]     value [960, 961, 962]     child of the new parent
+```
+
+The request receives `[804, 805, 806]`, and these three numbers are written into the first three entries of its row in `req_to_token`. The K and V tensors, megabytes per page, were never touched. This is why sharing is so cheap: it is a transaction on small integer arrays, and the GPU learns about it only through the row it reads anyway.
+
+**A read that writes.** Matching may split a node. No data moves, because two slices of one index array take the place of the original. The split pays for itself: the point where one request diverged from the stored path is likely to be a point where others will diverge too, such as the end of a system prompt.
+
+---
+
+## 5. Inserting
+
+When a request finishes, and also at checkpoints during its life (§7), its tokens and slots are inserted:
+
+1. Walk down as in matching.
+2. For the part of the key that is already in the tree, the request may hold its **own copy** of the same KV. This happens when two identical prompts were computed at the same time. The tree keeps the existing slots, and the request's duplicates are freed.
+3. For the rest, create a new leaf that takes over the request's slots.
+
+Step 2 is a real difference from vLLM, where duplicate blocks live side by side until the request ends. In SGLang the tree has one node per content, and duplicates vanish at insertion.
+
+The prompt and the output are inserted with a split between them, so that an answer nobody continues can be evicted while its prompt stays.
+
+---
+
+## 6. Locking and Eviction
+
+### 6.1 Locks
+
+A running request reads the KV of its prefix in every step, so those nodes must not disappear. `inc_lock_ref(node)` adds one to the lock count of the node *and all its ancestors*, and `dec_lock_ref` undoes it. The tree keeps two totals up to date: the number of tokens that are locked ("protected") and the number that could be evicted. The scheduler treats evictable tokens as available memory.
+
+### 6.2 Eviction
+
+When the allocator needs `n` slots that are not free:
+
+1. Collect the **evictable leaves**: nodes without children that no request has locked.
+2. Order them by the policy's score, by default the time of last access.
+3. Remove the lowest, return its slots to the free list, and, if its parent has become an unlocked leaf, add the parent to the candidates.
+4. Repeat until at least `n` tokens are free.
+
+Working from the leaves preserves the invariant that every cached node is reachable from the root. An inner node is always at least as recently used as its most recent child, because every access to a child passes through it. So LRU order over leaves is LRU order over the whole tree, and a popular system prompt is the last thing to go.
+
+### 6.3 The cost of evicting
+
+The set of evictable leaves is maintained incrementally, whenever a lock count or the number of children changes. An eviction call turns the set into a heap in `O(L)` for `L` leaves and pops victims at `O(log L)` each. With 20,000 cached conversations this takes a few milliseconds per call in Python, which would be too slow at every step. Two things prevent that. The scheduler asks for memory in batches, for all requests being admitted, and not one page at a time. And freed runs are long: evicting one leaf typically returns hundreds of slots.
+
+Slots themselves are freed by appending an index array to the free list. There is no zeroing and no GPU work, because old contents are harmless until someone reads them.
+
+### 6.4 Why eviction is not a failure
+
+The tree fills all free memory and then evicts continuously. That is the normal state of a busy server. The metric to watch is not whether eviction happens but whether evicted content is requested again.
+
+---
+
+## 7. A Request's Life With the Cache
+
+```
+arrive      tokenize; enter the waiting queue
+match       longest prefix → m tokens; lock the last node
+admit       allocate slots for the other prompt tokens (evict if necessary)
+prefill     compute from position m; write new KV into new slots
+checkpoint  insert the prompt into the tree; move the lock to the new node
+decode      one new slot per token
+finish      insert prompt + output; unlock; free duplicates and partial pages
+```
+
+**Early insertion.** The prompt becomes shareable as soon as its prefill has been processed, not when the request ends. With long prompts split into chunks, each finished chunk can be inserted. A second request with the same document can then reuse the first half while the second half is being computed.
+
+**At least one token is computed.** As in vLLM, a full match is cut by at least one token, because sampling needs logits. With pages of 64 tokens, the last full or partial page is recomputed.
+
+**In-batch duplicates.** If ten requests with the same new prefix wait together, computing it ten times would be wasteful. SGLang groups waiting requests by the beginning of their uncached part. One of each group is admitted at once, and the others are *temporarily deprioritized*, so that they run in a later batch and hit the cache that the first has filled. The check applies to requests with a short existing match, where it matters most.
+
+---
+
+## 8. A Worked Trace
+
+Page size 1, memory for 14 tokens. Capital letters are tokens.
+
+**1. Request 1: prompt `ABCD`, output `EF`.** No match. Four slots for the prompt, two for the output. After it finishes, the tree contains one path, split between prompt and output:
+
+```
+root ── ABCD ── EF                      cached 6, free 8
+```
+
+**2. Request 2: prompt `ABCDXY`, output `Z`.** The match covers `ABCD`, whose node gets locked. `XY` is computed.
+
+```
+root ── ABCD ─┬─ EF
+              └─ XYZ                    cached 9, free 5
+```
+
+**3. Request 3: prompt `ABQR`.** The match ends inside `ABCD`, which splits:
+
+```
+root ── AB ─┬─ CD ─┬─ EF
+            │      └─ XYZ
+            └─ QR                       cached 11, free 3
+```
+
+No KV moved. `AB` and `CD` are two slices of the old index array.
+
+**4. Request 4: prompt `MNOPS`, 5 tokens.** No match, and only 3 slots are free. Evictable leaves, oldest first: `EF`, `XYZ`, `QR`. Evicting `EF` gives 5 free slots, which is enough.
+
+```
+root ─┬─ AB ─┬─ CD ── XYZ
+      │      └─ QR
+      └─ MNOPS                          cached 14, free 0
+```
+
+`EF` went first because it had not been used since step 1. `ABCD`, equally old, survived: requests 2 and 3 refreshed it, and it is not a leaf. This is the behavior one would design by hand for shared prompts, and it follows from two rules, *leaves only* and *least recently used*.
+
+---
+
+## 9. Pages
+
+### 9.1 From tokens to pages
+
+The original RadixAttention matched single tokens. That is still possible (`--page-size 1`), but most deployments use larger pages. The reason is the kernels. TRTLLM-gen kernels on Blackwell need pages of 16 to 128 tokens, FlashMLA needs exactly 64, and FlashInfer's MLA kernel needs 1. If the user does not set a page size, SGLang chooses one that fits the attention backend.
+
+With pages, everything in the tree is aligned: keys are cut to whole pages, nodes split only at page boundaries, and the dictionary of children is keyed by a page of tokens rather than a single one.
+
+### 9.2 What it costs
+
+A prefix shorter than a page cannot be cached at all. A 32-token prompt with 64-token pages never hits. A longer prefix loses half a page on average, 32 tokens. For a 2,000-token system prompt, that is under 2%. For classification with 100-token prompts it can be a third of the work, and a smaller page or a different attention backend may be worth testing.
+
+### 9.3 The difference from vLLM has narrowed
+
+"RadixAttention matches tokens and vLLM matches blocks" used to be the standard comparison. Today both typically use 64-token units on the same kernels. The real difference is the *structure* above the pages.
+
+---
+
+## 10. Namespaces: LoRA, Images, and Salts
+
+Identical tokens do not guarantee identical KV. The tree key therefore has two parts, token IDs and an optional `extra_key`, and entries with different extra keys never share nodes:
+
+- **LoRA:** each adapter has its own subtree.
+- **Salts:** `cache_salt` or `extra_key` in a request isolates tenants, for the same security reason as in vLLM (File 03 §8.3).
+- **Images and audio:** the placeholder tokens for each media item are replaced, in the key only, by values derived from a hash of its content. Two conversations about the same picture share it, and different pictures with equal token counts do not collide. No special code is needed in the tree.
+
+A related subtlety concerns **EAGLE-style draft models**. The draft's KV entry at position `i` depends on the *next* token's embedding as well as on the current one. If the tree matched single tokens, a draft entry could be reused with the wrong successor. In this mode the key consists of token *pairs*, and a match of `n` pairs covers `n` tokens safely.
+
+---
+
+## 11. Cache-Aware Scheduling
+
+### 11.1 Order changes the hit rate
+
+Suppose memory holds one long prefix at a time, and the queue contains requests for prefixes A and B in the order A B A B A B. Served in that order, every request evicts the other's prefix and none hits. Served as A A A B B B, four of six hit. The cache is the same, and only the order differs.
+
+### 11.2 The theorem
+
+The paper proves an offline result: for a batch of requests that is known in advance, visiting the radix tree of their prompts in **depth-first order** achieves the optimal hit rate, provided the cache is at least as large as the longest request. The intuition: depth-first traversal finishes everything below a node before leaving it, so each edge is computed exactly once. It also shows that **longest-shared-prefix-first** order is equivalent to a depth-first order.
+
+Online, new requests arrive all the time and the guarantee is lost, but the heuristic remains good.
+
+### 11.3 An example with limited memory
+
+Six requests, each with 100 new tokens. Prefix P has 1,000 tokens. P1 and P2 extend it by 500 tokens each, and Q is an unrelated prefix of 1,000 tokens. Memory holds 2,200 tokens, and requests run one at a time.
+
+Arrival order: `P·P1`, `Q`, `P·P2`, `Q`, `P·P1`, `P·P2`.
+
+| Order | Tokens computed |
+|---|---|
+| Arrival order | 1,600 + 1,100 + 600 + 1,100 + 600 + 600 = 5,600 |
+| Depth-first: `P·P1`, `P·P1`, `P·P2`, `P·P2`, `Q`, `Q` | 1,600 + 100 + 600 + 100 + 1,100 + 100 = 3,600 |
+| Without any cache | 4 · 1,600 + 2 · 1,100 = 8,600 |
+
+In arrival order, `Q` and the two branches keep pushing each other out, so `Q`, `P1`, and `P2` are each computed twice. `P` itself survives throughout, because it is an inner node that every request below it refreshes. Depth-first order computes each edge of the tree exactly once. With memory for 5,000 tokens, both orders would compute 3,600. **Order matters when memory is scarce and prefixes compete, and only then.** On a server whose pool holds all active prefixes, `lpm` costs fairness and brings nothing.
+
+### 11.4 The policies
+
+`--schedule-policy` offers:
+
+| Policy | Order | Use |
 |---|---|---|
-| Data structure | hash map (prefix hash → blocks) | radix tree (compressed trie) |
-| Match granularity | block (e.g. 16 tokens) | token (any length) |
-| Partial-block match | no (only full blocks) | yes (edge splitting) |
-| Sharing structure | linear prefix | tree (multi-session branching) |
-| Lookup cost | O(num_blocks) hash lookups | O(matched_length) tree traversal |
-| Eviction | LRU on unreferenced blocks | LRU leaf-first on tree nodes |
-| Overhead | low (hash) | higher (tree management) |
-| Best for | shared system prompts, simple linear reuse | multi-turn, few-shot, tree-of-thought, RAG, complex sharing |
+| `fcfs` (default) | Arrival | General; fair |
+| `lpm` | Longest cached prefix first | Batch work with heavy sharing |
+| `dfs-weight` | Depth-first, heaviest subtree first | The same, with attention to groups |
+| `shortest-prefill-first` | Fewest *uncached* tokens first, with aging | Low mean TTFT for mixed prompts |
+| `uniboost` | Arrival plus a bounded boost for small requests | Good tail latency without starvation |
+| `hrrn` | Highest ratio of waiting time to work | Compromise |
+| `lof`, `random`, `routing-key` | Longest output first, random, by a key | Special cases |
 
-The trade-off: APC is simpler and lower-overhead, excellent for the common case of a shared linear system prompt. RadixAttention is more powerful — token-granularity matching (no wasted partial blocks), tree-structured sharing (multi-session, branching), and natural fork/join support — at the cost of more complex tree management and slightly higher per-request overhead. For workloads dominated by complex multi-call structure (the workloads SGLang was designed for), RadixAttention's richer model pays off; for simple high-QPS chat with one system prompt, the two are closer. Both rest on the same underlying capability PagedAttention introduced — sub-request KV addressing and sharing via reference counting (File 03 §14); RadixAttention is, in essence, a more sophisticated *policy* (tree-structured, token-granular) on top of a paged block pool.
+A frequent misunderstanding: the default is **not** `lpm`. The early design used cache-aware order by default, and many articles still say so. First come, first served was found to be the better general choice, because with memory large enough for the active prefixes, order matters little, while unfairness is always visible.
 
-### 8.1 Token-granularity and the block-size connection
+### 11.5 Bounded cost
 
-RadixAttention's token-granularity matching is enabled by SGLang's use of fine-grained (token-level) KV blocks (File 03 §13). Where vLLM's 16-token blocks force block-granularity matching (a prefix ending mid-block can't share the partial block), SGLang's token-level granularity lets a prefix of *any* length be shared exactly. The cost is more metadata (a block-table entry per token rather than per 16 tokens), which SGLang manages with the two-level `ReqToTokenPool`/`TokenToKVPool` indirection (§9). This is the concrete memory-design difference between the engines: vLLM trades match granularity for lower metadata overhead; SGLang trades metadata overhead for exact, token-granular sharing — each choice coherent with its prefix-caching philosophy.
-
----
-
-## 9. SGLang KV Cache Block Management
-
-SGLang's memory management uses a two-level indirection that supports token-granularity blocks and the radix tree.
-
-### 9.1 The two pools
-
-- **`ReqToTokenPool`:** maps a request ID to the sequence of token-buffer indices for that request's tokens. Essentially, for each request, a list of slots (one per token) into the token-level KV buffer. This is the request's "block table" at token granularity.
-- **`TokenToKVPool`:** maps token-buffer indices to the actual physical KV cache memory (the K/V tensors). This is the physical KV pool.
-
-The two-level scheme (`request → token indices → physical KV`) decouples the request's logical token sequence from the physical KV layout, allowing flexible reuse: shared prefix tokens (via RadixAttention) point to the *same* physical KV slots across requests, while each request's `ReqToTokenPool` entry records which slots are its tokens. This indirection is how SGLang achieves token-granularity sharing without exploding memory — the physical KV for a shared prefix exists once, and many requests' token-index lists reference it.
-
-### 9.2 The physical block pool
-
-A pre-allocated pool of KV buffers (like vLLM's, File 03 §7), managed with a free list for O(1) allocate/free. SGLang's `--mem-fraction-static` (File 11) controls how much GPU memory is reserved for static allocation (weights, CUDA graph buffers) vs the KV pool. The radix tree's nodes hold references into this pool; eviction (§4.3) frees pool slots.
-
-### 9.3 Reference counting for sharing
-
-As in the tree (§3.2), shared prefix KV has `ref_count > 1`; a node's KV is freed only when `ref_count == 0` and it's selected for eviction. Decode-only new tokens have `ref_count == 1`. The reference counting is the correctness core (like vLLM's, File 03 §5.4) — a bug means premature free (corruption) or leak. The radix tree's ref_count on nodes and the pool's ref_count on physical slots together track sharing across all sessions.
-
-### 9.4 Metadata overhead
-
-Token-granularity means more metadata: a per-token entry in `ReqToTokenPool` and the radix-tree node bookkeeping. The tree itself is compact (one node per branch, not per token, §3.1) — for 1M cached tokens with average segment length 64, ~15K nodes × ~200 bytes ≈ 3 MB of tree metadata, negligible against the KV cache itself (gigabytes). So the token-granularity choice's overhead is manageable, and the radix-tree compression keeps the structural metadata small.
+`lpm` needs a match for every waiting request, and it needs it again whenever the tree changes. With thousands of requests this would take longer than the GPU step. Therefore, when more than 128 requests wait, SGLang samples: it examines the first 64 at intervals and commits to a batch chosen from them. Older versions fell back to `fcfs` completely at this point.
 
 ---
 
-## 10. The SGLang Scheduler and RadixAttention
+## 12. Starvation and Its Remedies
 
-SGLang's scheduler (`sglang/srt/managers/scheduler.py`, full architecture File 09) integrates RadixAttention into continuous batching.
+Any policy that prefers cache hits can starve a request that has none. As long as new requests for popular prefixes arrive, the cold one waits.
 
-### 10.1 Cache-aware scheduling
+- **Aging** (`shortest-prefill-first`): waiting lowers a request's effective size, measured in tokens processed since it arrived, and an age cap moves very old requests to the front.
+- **Bounded boost** (`uniboost`): a small request may overtake only those that arrived within a limited time before it. The parameter `--uniboost-gamma` sets the limit, and it can adapt itself to the observed tail latency.
+- **Priorities** (`--enable-priority-scheduling`): the client decides. A high-priority request can also preempt running requests of much lower priority, controlled by a threshold.
 
-Before scheduling each request, the scheduler runs `match_prefix` to compute the request's prefix-hit length — i.e. how much of its prompt is already cached and thus free to "compute." This lets the scheduler:
-
-- **Size the actual prefill work** correctly (only the non-cached suffix counts against the token budget).
-- **Optionally prioritize cache-warm requests** — those with large prefix hits are cheap to run (little compute), so scheduling them is high-throughput. SGLang can order admission to favor cache-warm requests, a policy enabled by its explicit prefix-hit-length computation (File 04 §20, §24).
-
-### 10.2 Continuous batching with RadixAttention
-
-The scheduler's loop (detailed in File 09 §continuous batching):
-1. Check the waiting queue for new requests.
-2. For each, run RadixAttention `match_prefix` → prefix hit length.
-3. Allocate KV (token slots) for the *non-cached* suffix only.
-4. Merge prefill and decode requests into one batch (varlen, File 02 §20).
-5. Enforce the token budget (`max_total_num_tokens`).
-6. Build the `ModelWorkerBatch` and dispatch to the executor.
-
-After each step, update each request's state (append new token, check stop conditions, extend its radix-tree path), remove finished requests (decrement ref_counts), and promote from the waiting queue if budget allows.
-
-### 10.3 Chunked prefill and request states
-
-SGLang supports chunked prefill (`--chunked-prefill-size`, File 04 §7), interleaving prefill and decode, with chunks aligned to radix-tree boundaries where possible. Request states (`Waiting`, `Running`-prefill, `Running`-decode, `Finished`) are managed by the scheduler; aborts (client disconnect) free the request's non-shared KV and decrement ref_counts on shared nodes (File 04 §28). The integration is tight: the scheduler is *the* place RadixAttention's match/insert/evict operations are invoked, woven into the per-step batching decisions.
+If the 99th percentile of TTFT matters to you, start with `fcfs` or `uniboost`. `lpm` is a tool for throughput.
 
 ---
 
-## 11. XGrammar — Structured Output Engine
+## 13. Eviction Policies
 
-SGLang's second major contribution (alongside RadixAttention) is **XGrammar** (Zheng et al., arXiv 2411.15100), a constrained-decoding engine that makes grammar-constrained generation (JSON, regex, CFG) near-free in latency. Foundations are in File 02 §10; here is the depth.
+`--radix-eviction-policy` selects the score used in §6.2:
 
-### 11.1 The problem restated
+| Policy | Evicts first | Good for |
+|---|---|---|
+| `lru` (default) | The least recently used leaf | Most workloads |
+| `lfu` | The least often hit | A few prompts far more popular than the rest |
+| `slru` | Anything not yet hit twice, then LRU | Protection against floods of one-off prompts |
+| `priority` | Content inserted by low-priority requests | Together with priority scheduling |
+| `tlru` | Conversation tails beyond what a TTFT target needs | Tail latency of multi-turn traffic |
+| `state_cost` | Recurrent-state checkpoints that are cheap to rebuild | Hybrid models |
+| `joint_lru` | Full-attention and window KV in one common order | Hybrid models with unified memory |
 
-Constrained decoding masks, at every step, all tokens that would violate the grammar (set their logits to `−∞`). The naive cost is high: vocabularies are 32K–256K tokens, and computing "which tokens are valid in the current grammar state" each step, for each sequence, is expensive — early implementations spent 5–15% of decode latency on it. For production structured output (function calling, JSON APIs, agents), this overhead is unacceptable at scale.
+**The idea behind `tlru`** (arXiv 2510.15152) is worth knowing. LRU maximizes the hit rate, and users notice only slow responses. If the next turn of a conversation can miss its target only when more than ξ tokens are uncached, then keeping *all* of its history is more than necessary. Tail-optimized LRU keeps enough of each conversation to stay below ξ, and gives up the rest first. The hit rate may fall a little while the 95th percentile of TTFT improves.
 
-### 11.2 Push-down automata and precomputed masks
-
-XGrammar compiles the grammar to a **push-down automaton (PDA)** — more expressive than a finite-state machine, able to handle the *recursive*, *nested* structures of context-free grammars (e.g. nested JSON objects/arrays, balanced brackets) that a flat FSM cannot. The compilation pipeline: JSON schema → EBNF grammar → LL(1) parser tables → PDA. 
-
-The key optimization is **precomputing per-state allowed-token masks**. For each PDA state, XGrammar precomputes (offline, at compile time) the bitmask over the vocabulary of which tokens are allowed in that state. At inference, masking is then just: look up the current PDA state → fetch its precomputed token mask → apply to the logits. This is **O(1) per decode step** (a mask lookup and apply) instead of O(vocab_size) per-step FSM evaluation. An **adaptive token-mask cache** caches masks for recently-seen grammar states, so even dynamically-encountered states are fast after first computation.
-
-### 11.3 Compilation optimizations
-
-Grammar compilation includes: expanding nullable rules, factoring common prefixes, identifying equivalent states (state minimization), and handling the tokenizer's subword structure (a grammar terminal may span multiple tokens, or a token may straddle grammar terminals — XGrammar reconciles the byte-level grammar with the token vocabulary). Compilation is fast — typically <100 ms for a typical JSON schema — so it can be done per-request for arbitrary schemas without prohibitive latency, and cached for repeated schemas.
-
-### 11.4 Integration with SGLang and batched masking
-
-At inference, a `Grammar` object wraps the compiled grammar and a `GrammarMatcher` tracks the current PDA state for each constrained sequence (advancing one token per step, File 04 §29). Multiple requests with *different* grammars are processed in one batch — each carries its own matcher state, and a **CUDA kernel applies each sequence's mask to its logits in parallel** across the heterogeneous batch. The matcher advance and next-mask computation are CPU work overlapped with the GPU forward pass (File 04 §29), so the structured-decoding overhead stays off the critical path.
-
-### 11.5 Performance
-
-XGrammar achieves **<1% decode-step overhead** for typical schemas — versus 5–15% for naive per-step FSM evaluation. This near-zero overhead is what makes structured output viable in production at scale: function calling and JSON APIs (File 07 §12, File 20 §agents) can be the *default* rather than an expensive option. XGrammar has been adopted beyond SGLang (including by vLLM as a guided-decoding backend), a sign of its impact. It is the structured-output counterpart to RadixAttention's prefix reuse — both take a workload pattern (multi-call sharing; constrained output) that naive engines handle expensively and make it nearly free through a better algorithm and data structure.
-
-### 11.6 Preserving the output distribution
-
-A subtle but important property: well-implemented constrained decoding masks invalid tokens and *renormalizes* over the valid ones, so the model still samples according to its (constrained) probability distribution — it doesn't just greedily pick the first valid token. This preserves output quality within the grammar: the model expresses its preferences among valid continuations. XGrammar applies the mask before the sampler's normalization (File 06 §10), so temperature/top-p still operate on the valid token set. The combination of correctness (always valid output) and quality (sampling within the constraint) is what distinguishes a production-grade grammar engine from a naive "reject invalid tokens" loop.
+An example: the TTFT target allows 8,000 uncached tokens, and a typical turn adds 1,000. A conversation with 30,000 tokens of history then stays within the target if 23,000 of them are cached. T-LRU marks the last 7,000 as "safe to evict". With 100 idle conversations this frees 700,000 tokens. Plain LRU would obtain the same memory by erasing the 23 oldest conversations completely, and when one of their users returns, the next turn computes 31,000 tokens and misses the target by a factor of four. T-LRU distributes the loss: everyone's next turn is a little slower, and nobody's is terrible. The two parameters, `threshold` and `next_prompt_estimate`, must come from your own measurements.
 
 ---
 
-## 12. The SGLang Frontend Language
+## 14. Sessions
 
-SGLang's name — *Structured Generation Language* — refers to its **frontend DSL**, a Python-embedded language for expressing multi-call LLM programs, tightly coupled to the RadixAttention backend. This frontend has no vLLM equivalent and is the source of SGLang's program-level optimizations.
+An agent that runs a tool for two minutes looks, to LRU, exactly like an abandoned conversation. With `--enable-session-radix-cache`, requests can carry a `session_id`. The tree remembers which nodes belong to which open session and evicts unreferenced nodes first. This is *soft* protection: under enough pressure, session content is evicted as well.
 
-### 12.1 The DSL
-
-SGLang programs are Python functions decorated with `@sgl.function`, using primitives:
-
-- **`sgl.gen(name, ...)`:** generate text (optionally constrained by `regex=`, `json_schema=`, `choices=`).
-- **`sgl.select(name, choices)`:** force the model to pick from a discrete set of options — implemented efficiently by computing logits only for the first diverging token among the choices (you don't generate full options, just enough to disambiguate).
-- **`sgl.fork(n)`:** branch into `n` parallel continuations from the current context (§7).
-- **`sgl.image(...)`:** include an image (multimodal, File 14).
-- String operations to build prompts, plus normal Python control flow (loops, conditionals) interleaved with LLM calls.
-
-A program reads like ordinary Python but expresses an LLM *computation graph* — the sequence and structure of LLM calls, their shared context, and their branching.
-
-### 12.2 Interpreter and lazy execution
-
-`@sgl.function`-decorated functions compile to a `Program` object; an `Interpreter` executes it on the `Runtime`. Execution is *lazy* in the sense that the runtime sees the program's structure and can optimize across calls: batching multiple `gen()` calls from concurrent sessions, parallelizing independent `fork` branches, and ordering execution for maximum GPU utilization. This is the program-aware scheduling that distinguishes SGLang (File 04 §24) — the runtime exploits structural knowledge a request-level engine can't see.
-
-### 12.3 Structural (ahead-of-time) batching
-
-The headline frontend optimization: SGLang can batch LLM calls from *different users running the same program* at the call level. If two users invoke the same `@sgl.function` with different inputs, the runtime recognizes the shared program structure and batches the corresponding LLM calls together — even though the users are independent. This **structural batching** is unique to SGLang's program-aware design; a request-level engine sees two unrelated requests and can only batch them opportunistically via continuous batching, whereas SGLang knows they have the same structure and can batch them deliberately, sharing the program's common prefixes via RadixAttention. The frontend and backend co-design — the DSL exposes structure, RadixAttention reuses shared KV, the scheduler batches structurally — is the integrated system SGLang's paper describes.
-
-### 12.4 Constrained generation primitives
-
-The frontend's constrained primitives map to XGrammar (§11):
-- **`sgl.gen(regex=r"\d{3}-\d{4}")`:** regex-constrained generation.
-- **`sgl.gen(json_schema=schema)`:** JSON-schema-constrained — guarantees valid, conforming JSON (function calling, File 07 §12).
-- **`sgl.select(choices=["yes","no"])`** / **`sgl.gen(choices=...)`:** discrete choice, efficiently computing only the disambiguating logits.
-
-These make structured programs (extraction, classification, tool use, form-filling) both reliable (always valid output) and efficient (XGrammar's near-zero overhead, `select`'s minimal-computation choice). The frontend thus unifies SGLang's three innovations — RadixAttention (reuse shared context across calls), XGrammar (constrain output cheaply), and program-aware scheduling (batch and parallelize across the program structure) — into a single coherent programming model for structured LLM applications.
+The application must close sessions (`POST /close_session`), including on error paths. Otherwise abandoned sessions accumulate protected content, and the policy gradually turns back into plain LRU with extra bookkeeping.
 
 ---
 
-## 13. A Worked Radix-Tree Trace
+## 15. The Unified Radix Cache
 
-To cement the data structure, trace the tree through a sequence of requests. Tokens are shown as letters for clarity; in reality they are token IDs and edges hold thousands.
+### 15.1 One tree, several kinds of content
 
-**State 0 — empty tree:** just a root node.
+Sliding-window layers need only recent tokens. Recurrent layers need one state per position of interest. SGLang first handled each combination with a specialized tree class. They have been merged into the **UnifiedRadixCache**, now the default for most configurations.
 
-**Request A: tokens `S Y S Q1`** (system prompt `SYS` + query `Q1`). `match_prefix` finds nothing (empty tree) → compute all of `SYSQ1`, then `insert`. Tree:
+There is one tree of *keys*. Each node carries separate data for each **component**:
+
 ```
-root ── "SYSQ1" (node A, KV for 5 tokens, ref=1 while A runs)
+node "…tokens 512–1023…"
+   ├─ Full:   512 KV slots
+   ├─ SWA:    KV slots, or a tombstone (already released)
+   └─ Mamba:  a state slot, or nothing
 ```
-A generates answer `A1`, extending its path: `root ── "SYSQ1A1"` (the generated tokens are appended to A's node/path).
 
-**Request B: tokens `S Y S Q2`** (same system prompt, different query). `match_prefix` walks from root: matches `SYS` along node A's edge, then diverges (A has `Q1`, B has `Q2`). **Edge split** at position 3: node A's `"SYSQ1A1"` edge splits into a parent node `"SYS"` (shared, the system prompt KV) and a child `"Q1A1"` (A's tail). B becomes a second child:
-```
-root ── "SYS" (shared, ref=2)
-          ├── "Q1A1"  (request A's tail)
-          └── "Q2"    (request B's tail, newly computed)
-```
-B reused the 3-token `SYS` prefix (no recomputation) and computed only `Q2`. The split happened automatically because the tokens diverged mid-edge — token-granularity matching in action (§4.2).
+Every component defines its own rules through a small interface: when a node counts as a match for it, what to lock, what to evict, and what to do when a node splits. The tree knows only keys and calls the components.
 
-**Request C: tokens `S Y S Q1 A1 Q3`** (a follow-up turn after A's conversation). `match_prefix` matches `SYS` then `Q1A1` (both cached, from A) → reuses 5 tokens, computes only `Q3`:
-```
-root ── "SYS" (ref=3)
-          ├── "Q1A1" (ref=2)
-          │      └── "Q3"  (request C's new turn)
-          └── "Q2"
-```
-C is a multi-turn continuation reusing the entire prior conversation — the chat case (§6.1). 
+### 15.2 Matching with components
 
-**Eviction:** suppose memory fills and `Q2` (request B, now finished, ref=0) is the least-recently-used leaf. It's evicted (its KV freed), leaving its parent. `SYS` (high in the tree, frequently accessed, ref>0) is retained — leaf-first LRU keeps the hot shared prefix (§4.3). 
+A node is a valid stopping point only if *all* components agree. Full attention needs KV on the entire path. The window component needs KV for the last `w` tokens before the point. The recurrent component needs a state exactly there. The walk goes down as far as the full-attention KV reaches and remembers the deepest node that satisfied everyone.
 
-This trace shows all four operations — match, insert, edge-split, evict — and why the tree captures the sharing structure exactly: `SYS` shared by three requests, `Q1A1` shared by A and C, each computed once.
+### 15.3 Eviction with cascades
+
+Each component has its own memory and its own pressure. If only the state pool is full, only states are evicted, and the KV stays. The rule for dependencies: removing the *more fundamental* data removes what depends on it. Without full KV, a node is useless to the other components. A leaf loses everything, an inner node may lose its state while keeping its KV.
+
+### 15.4 "The tree decides, the cache executes"
+
+The tree core produces a list of actions, such as "free these slots" and "copy this state", and a controller performs them on the pools. That separation is what allows a second tree core in Rust, and it lets the tree be tested without a GPU.
 
 ---
 
-## 14. Distributed RadixAttention
+## 16. Prefix Caching for Recurrent Layers
 
-RadixAttention extends to multi-GPU and multi-replica settings, each with considerations.
+### 16.1 The checkpoint problem
 
-### 14.1 Across tensor-parallel ranks
+KV for tokens 0–999 can serve a request that shares only tokens 0–399: use 400 entries, ignore the rest. A recurrent state after token 999 cannot be reduced to the state after token 399. It is one summary of everything. Reuse is possible only at positions where a state was *saved*.
 
-Under TP (File 05 §2), the KV cache is sharded by head across ranks, but the radix tree's *structure* (which token sequences are cached, the ref counts, the eviction order) is replicated and kept consistent across ranks — like vLLM's replicated block tables (File 03 §19). All ranks make identical match/insert/evict decisions (driven by the scheduler) so their sharded KV stays consistent; each rank holds its head-shard of every cached node's KV. A divergence would corrupt the cache, so the tree operations are coordinated centrally and applied in lockstep, exactly as block-table mutations are in vLLM.
+A state is large. Take Qwen3-Next-80B: 48 layers, of which 36 are Gated DeltaNet layers with 32 heads and a 128 × 128 matrix per head, usually kept in FP32:
 
-### 14.2 Across data-parallel replicas
+```
+state per layer    = 32 · 128 · 128 · 4 bytes      = 2.1 MB
+state per request  = 36 layers                     ≈ 75 MB
+KV per token       = 12 full layers · 2 · 2 KV heads · 256 · 2 bytes = 24.6 KB
+one state          ≈ the KV of 3,000 tokens
+```
 
-With multiple DP replicas (File 05 §7), each replica has its *own* radix tree (its own KV pool). This means a prefix cached on replica 1 is *not* automatically available on replica 2 — so naive round-robin load balancing scatters a shared prefix across replicas, and each must compute it (low aggregate hit rate). The fix is **prefix-cache-aware routing** (File 05 §7.2, File 04 §20): route requests with the same prefix to the same replica, concentrating that prefix's cache hits on one tree. SGLang deployments use such routing (consistent hashing on the prefix) to make RadixAttention effective across replicas — turning per-replica caching into effective cluster-wide caching via routing. This is the data-parallel analog of the intra-engine cache awareness, and it's essential: without it, the multi-call efficiency RadixAttention provides within a replica is diluted across the fleet.
+Saving a state at every 64-token page would cost fifty times as much memory as the KV itself. And a *running* request needs several slots at once: its working state, buffers for the overlap scheduler, and a checkpoint in progress. With the default strategy, that makes five.
 
-### 14.3 RadixAttention in disaggregation
+### 16.2 Where to save
 
-In a prefill–decode disaggregated setup (File 04 §10, File 15), prefill workers maintain the radix tree (prefix caching happens during prefill). Routing prefix-sharing requests to the same prefill worker maximizes its tree's hit rate (Mooncake's prefix-aware routing, File 04 §10.4). The decode workers don't need the tree (they continue generation on transferred KV). So RadixAttention lives on the prefill side in disaggregation, and the routing that concentrates prefixes there is what preserves its benefit — again, caching effectiveness depends on routing.
+`--hybrid-cache-checkpoints-level` controls this:
+
+- **Level 2 (default):** at branch points, at the end of the prompt, and at the end of the finished request.
+- **Level 3:** additionally after every prefill chunk and at intervals during decoding.
+
+The defaults are chosen for conversations. The next turn continues either from the end of the last answer or, if the template removes the reasoning, from the end of the last prompt. Both positions have a checkpoint.
+
+A new shared prefix has no checkpoint at first. When a second request diverges from the first one there, the tree sees a branch point, and a state is saved while the second request passes it. From the third request on, the prefix is reusable, just as with vLLM (File 03 §13.4).
+
+### 16.3 The residency cliff
+
+How memory is divided between states and KV can matter more than how much there is. The SGLang documentation gives a measurement: an agent trace with 48 sessions on GLM-5.3-Flash, with the *same total memory* divided in three ways.
+
+| State slots | KV tokens | Hit rate | Output throughput |
+|---|---|---|---|
+| 429 | 5.89M | 6% | 1.0× |
+| 300 | 7.48M | 22% | 1.2× |
+| 192 (lazy buffers) | 8.81M | 89% | 4.8× |
+
+In the first row, sessions do not quite fit into the KV pool, and LRU evicts each one shortly before it returns. That is the classic failure of LRU for cyclic access: a pool slightly too small performs almost as badly as none. Once all sessions fit, the hit rate jumps. The lesson applies beyond hybrid models. *Hit rate as a function of memory is not a smooth curve but has a cliff, and it pays to know on which side you are.*
+
+### 16.4 Copy on write
+
+A request that starts from a cached state will modify it. The state is therefore copied into a private slot first. KV needs no such copy, since old entries are never changed.
 
 ---
 
-## 15. Multimodal RadixAttention (Image Prefix Caching)
+## 17. Unified Memory: One Arena for Everything
 
-RadixAttention is a natural fit for **vision-language** workloads (File 06 §9, File 14). The image's KV (the LLM's KV for the image-feature tokens) is fixed for a given image regardless of the question asked about it. So in multi-turn visual QA — "describe this image," then "what color is the car?", then "how many people?" — all referencing the same image, the image's KV (often hundreds of tokens) is computed once and reused across all questions via the radix tree. The image bytes (or a hash) key the tree path, so the same image with different questions matches the cached image prefix and computes only each question's tokens. For applications doing many queries per image (visual search, document understanding, iterative editing), this is a large saving — and RadixAttention provides it automatically, the same way it caches text prefixes. SGLang's `sgl.image()` primitive (§12.1) and its preprocessing pipeline (File 09) integrate images into the prefix-caching flow. This is one reason SGLang is strong for multimodal serving: the prefix-caching mechanism that helps text multi-call workloads helps image-grounded multi-turn workloads identically.
+### 17.1 The sizing problem
+
+A hybrid model needs a KV pool and a state pool. How large should each be? With long prompts, KV runs out first. With many short requests, state slots do. Any fixed split (`--mamba-full-memory-ratio`) is wrong for some traffic, and one pool sits idle while the other blocks admission.
+
+### 17.2 The design
+
+With `--enable-unified-memory`, all kinds share one byte buffer, the **arena**:
+
+```
+low addresses                                                     high addresses
+| state slots → grows up |   window KV (floats)   | ← full KV grows down |
+```
+
+- **Bands.** Each kind occupies a contiguous band. The two at the ends grow toward the middle, and bands in between can be relocated.
+- **Virtual IDs.** Requests and the tree store virtual page numbers. A table per band maps them to physical pages. A page can move without anyone rewriting request rows, just as an operating system moves physical memory below a page table.
+- **Lazy compaction.** Freed pages leave holes, which are reused in place. Only when a band must grow and has no room are pages moved, by GPU copies that are ordered after every step that might still read them.
+- **Concrete questions.** Free space is no longer one number. The scheduler asks "can the arena serve *this* demand of so many KV pages and so many state slots, given the best possible rearrangement?"
+
+### 17.3 An example
+
+An arena of 60 GB, states of 75 MB, KV of 24.6 KB per token.
+
+- *Morning, short chats:* 300 requests with 2,000 tokens each and two slots per request need 600 states (45 GB) and 0.6 million tokens (15 GB). It fits exactly.
+- *Afternoon, documents:* 20 requests with 100,000 tokens each need 40 states (3 GB) and 2 million tokens (49 GB). It fits.
+
+With separate pools, a split of 45 to 15 GB serves the morning and holds only six of the afternoon's documents. A split of 5 to 55 serves the afternoon and only 33 of the morning's 300 chats. The arena serves both. During the change, state slots are freed, the band shrinks after compaction, and KV grows into the space, without a restart and without anyone choosing a ratio.
+
+### 17.4 When to use it
+
+It is made for hybrid models with changing traffic. For models with full attention only, there is nothing to share, and SGLang refuses the option at startup. Some features are not supported together with it yet, so check the documentation's compatibility table.
+
+vLLM solves the same problem by forcing all kinds into pages of equal size (File 03 §12). The arena wastes less memory and needs more machinery.
 
 ---
 
-## 16. Benchmark Results and the SGLang Paper
+## 18. HiCache: Three Levels
 
-The SGLang paper (arXiv 2312.07104) and subsequent benchmarks demonstrate RadixAttention's impact:
+### 18.1 The hierarchy
 
-- On workloads with significant prefix sharing (multi-turn chat, few-shot, tree-of-thought, JSON decoding, multi-call agents), SGLang showed **up to several-fold throughput improvements** over baseline systems without automatic fine-grained KV reuse, driven by the cache-hit reduction in prefill compute and memory (§2's ~40× prefill reduction for heavy-sharing cases).
-- The combination of RadixAttention + structural batching + XGrammar made structured, multi-call programs dramatically more efficient than running them as independent constrained-decoding requests on a generic engine.
-- General-traffic comparisons (File 11 §vLLM vs SGLang): SGLang typically leads by 10–30% on prefix-sharing-heavy workloads (RadixAttention benefit); the two are close, or vLLM leads, on workloads *without* shared prefixes (where RadixAttention's tree overhead is pure cost with no reuse to offset it). Both improve rapidly; the right choice depends on the workload's sharing structure.
+GPU memory holds minutes of history. **HiCache** (`--enable-hicache`) adds two levels, named after CPU caches:
 
-The deeper claim of the paper is *co-design*: by exposing program structure in the frontend and exploiting it in the backend (RadixAttention reuse, structural batching, constrained decoding), SGLang serves structured LLM programs far more efficiently than treating each LLM call as an opaque, independent request. For the growing class of agentic, multi-call, structured-output workloads (File 20 §agents), this co-design is increasingly valuable.
+| Level | Medium | Shared? | Typical size |
+|---|---|---|---|
+| L1 | GPU memory | One instance | 50–500 GB |
+| L2 | Host memory | One instance | 0.5–2 TB per node |
+| L3 | A storage backend | All instances that point to it | 10 TB and more |
+
+L2 belongs to a single instance, even if two run on the same host. Only L3 is shared.
+
+### 18.2 One tree over two levels
+
+The tree is extended rather than duplicated. A node records where its data is: on the GPU, on the host, or both. When the GPU copy is evicted and a host copy exists, the node stays in the tree. Matching returns two lengths, the part on the GPU and the part on the host behind it.
+
+L3 is *not* mirrored in the tree, since other instances change it all the time. It is queried by page hash when needed.
+
+### 18.3 Loading
+
+For a host hit, KV is loaded to the GPU **layer by layer while prefill is running**. While layer `N` computes, layer `N + 1` is being copied. Since computing the new tokens of a layer usually takes longer than copying the cached ones, the load is hidden almost entirely.
 
 ---
 
-## 17. Frontend Programs by Example
+## 19. HiCache: Prefetching and Writing
 
-Concrete SGLang programs illustrate how the DSL expresses structure that the runtime exploits.
+### 19.1 Prefetch from L3
 
-### 17.1 A multi-step extraction program
+When a request enters the queue, its uncached part is looked up in L3. If at least 256 tokens are found (the default threshold), a background thread copies them into host memory while the request waits. When the scheduler wants to admit it, what happens to an unfinished prefetch depends on the policy:
+
+- `best_effort`: stop and use what has arrived. Lowest latency.
+- `wait_complete`: wait for all of it. Highest hit rate.
+- `timeout`: wait up to a limit that grows with the size, by default 1 second plus 0.25 seconds per 1,024 tokens. Recommended for production, with values adapted to your storage.
+
+All tensor-parallel ranks must act on the *same* number of tokens, so they agree on the minimum through an all-reduce.
+
+A timeline shows how the pieces fit. A request with 40,000 prompt tokens arrives. 5,000 are on the GPU, 10,000 on the host, and L3 has 20,000 more. Storage delivers 1 GB/s of useful KV per rank, 12,500 tokens per second at 80 KB per token.
+
+| Time | What happens |
+|---|---|
+| 0 ms | Match: 5,000 tokens in L1, 10,000 in L2. The rest is looked up in L3: 20,000 found, prefetch starts |
+| 0–300 ms | The request waits in the queue anyway. 3,750 tokens arrive |
+| 300 ms | The scheduler could admit it. `best_effort` stops here: 18,750 cached, 21,250 to compute, 620 ms of prefill |
+| 1,600 ms | `wait_complete` has everything: 35,000 cached, 5,000 to compute, 145 ms |
+
+`best_effort` delivers the first token after 0.9 s, and `wait_complete` after 1.75 s. But the second uses a quarter of the GPU time. If the server is busy, those 475 ms of saved computation benefit everyone else. The `timeout` policy lets you choose a point in between. This example also shows what makes L3 attractive: *bandwidth*. At 10 GB/s per rank the prefetch would finish within 160 ms, and there would be nothing to decide.
+
+### 19.2 Writing
+
+| Policy | Copies to the next level | Trade |
+|---|---|---|
+| `write_through` | Immediately | Best hit rate, most traffic |
+| `write_through_selective` | After a node has been hit more than a set number of times | Filters one-off content |
+| `write_back` | Only on eviction | Least traffic; slower eviction |
+
+For MLA models every rank holds the same latent cache, so only one writes.
+
+### 19.3 Backends
+
+Mooncake, 3FS, NIXL (which reaches file systems, GPUDirect Storage, and object stores), AIBrix KVCache, a simple file backend, and others. LMCache can replace HiCache as a whole. Custom backends implement a small abstract class.
+
+---
+
+## 20. When HiCache Pays Off
+
+**Step 1: is there anything to gain?** Compare the hit rate you have with the one you could have. For conversations, the ideal is about `1 − 2/(T + 1)` for `T` turns (File 03 §21). If you measure 60% where 92% is possible, eviction or routing is costing you.
+
+**Step 2: is loading faster than computing?** Per token, loading takes `KV bytes per rank / bandwidth`, and prefill takes `1 / throughput`:
+
+| Model and layout | Load from host, 50 GB/s | Load from L3, 10 GB/s per GPU | Prefill |
+|---|---|---|---|
+| 70B dense, TP=4, 80 KB per token | 1.6 µs | 8 µs | 29 µs |
+| 8B dense on one GPU, 128 KB per token | 2.6 µs | 13 µs | ~13 µs (H100), ~6 µs (B200) |
+| MLA MoE, TP=8, 70 KB per token | 1.4 µs | 7 µs | ~15 µs |
+
+Host memory wins everywhere. Remote storage wins for large models. For the 8B model it breaks even on an H100 and *loses* on a B200, where computing is cheaper than fetching.
+
+**Step 3: how large?** The host level should be several times larger than the GPU pool. If it is smaller, it mostly holds copies of what the GPU has anyway, and the server warns about this. Size it from the working set, as in File 03 §17.4.
+
+**A worked case.** 200 concurrent coding sessions with 50,000 tokens on average, on the 70B deployment. The working set is 10 million tokens, and the GPU pool holds 0.7 million. With L1 only, a session is almost always evicted before its next turn, and a turn costs a 50,000-token prefill, 1.5 seconds of the whole machine. With 1.6 TB of host memory for KV, holding 5 million tokens, about half the turns hit L2, and their cost falls to 80 ms of mostly hidden transfer. Prefill load is cut in half. With an L3 for the rest, nearly every turn hits.
+
+---
+
+## 21. Parallelism
+
+**Tensor parallelism.** All ranks hold the same tree and make the same decisions independently. They receive the same requests in the same order and run the same deterministic code, so no synchronization is needed for matching and eviction. Anything non-deterministic, above all wall-clock time, must be handled with care. This is why aging is measured in processed tokens and why asynchronous transfers need an all-reduce before their result is used.
+
+What happens when ranks disagree? Suppose rank 0 matched 640 tokens and rank 1 matched 704, because an eviction happened in a different order. Rank 0 now runs 64 more prompt tokens than rank 1 in the same step. The first all-reduce adds tensors of different shapes, or worse, equal shapes with different meaning. The result is a hang or garbage. For this reason every input to a decision must be identical on all ranks: requests are broadcast by rank 0, ties are broken by request ID and not by memory address, and time is measured by rank 0 or not at all. If you write a custom eviction or scheduling policy, this rule is the one to remember.
+
+**Data parallelism.** Each DP rank has its own scheduler, pool, and tree. The dispatcher or router decides which one gets a request.
+
+**DP attention** (`--attn-dp-size`). Within one TP group, each attention rank has its own tree. For MLA models this multiplies capacity, since the caches are no longer copies (File 05 §16). It also splits the prefix cache, which makes routing by prefix important even *within* one server.
+
+---
+
+## 22. The Router
+
+`sgl-router`, written in Rust, places requests on servers or DP ranks. Its policies include random, round-robin, power-of-two-choices, consistent hashing, and **cache-aware**.
+
+The cache-aware policy keeps an approximation of every worker's tree. In simple setups the router builds it from the requests it has sent, and with KV events enabled on the servers, it learns about actual insertions and evictions. A request goes to the worker with the longest match, unless that worker is overloaded.
+
+`--affinity-mode balanced` defines "overloaded" in useful units: a worker's load is its uncached tokens waiting *plus the tokens this request would add there*. A worker with a complete match adds almost nothing, so it can be considerably busier than others and still win. If the measured hit rate falls after enabling balancing, the threshold is too tight.
+
+**Balanced affinity by example.** Worker A holds 30,000 of a request's 32,000 tokens and has 24,000 uncached tokens waiting. Worker B holds nothing and has 2,000 waiting. A's score is `24,000 + 2,000 = 26,000`, and B's is `2,000 + 32,000 = 34,000`. A still wins, although its queue is twelve times longer. Only when A has more than 32,000 tokens waiting does B become the better choice. Measuring load by the *number of requests*, as ordinary balancers do, would have moved the request long before, and B would have computed 30,000 tokens for no reason.
+
+**What a router is worth.** The hit rates that make RadixAttention worthwhile, 50% to 99% on the paper's benchmarks, assume that a request reaches the worker holding its prefix. With several workers and random routing, much of that is lost (File 05 §8.1). At eight or more replicas, the router's policy usually has more influence on cost than anything inside the engine.
+
+---
+
+## 23. With Disaggregation and Speculation
+
+**Prefill–decode disaggregation.** The prefill worker's tree works as described. The decode worker receives KV that it did not compute. By default it has no tree, and the prefill side sends everything. With `--disaggregation-decode-enable-radix-cache`, the decode worker keeps finished conversations, and for the next turn only the *new* part has to be transferred. The prefill worker still needs the complete history, in its own tree or HiCache, to compute that part. Decode workers can also write generated tokens to L3, where the prefill side finds them for the next turn. Without this, every answer must be recomputed as a prompt.
+
+**Speculative decoding.** Draft tokens occupy slots after the verified end of the sequence and are never inserted into the tree. If the draft model has its own KV cache, it uses the same slot indices, so one tree serves both models. EAGLE-type drafts need the token-pair keys of §10.
+
+---
+
+## 24. Structured Output: the Problem
+
+Programs that consume model output need it to have a form: valid JSON, one of five labels, a well-formed function call. Asking politely in the prompt works most of the time, and "most of the time" is a poor contract for software.
+
+**Constrained decoding** enforces the form during generation. Before each token is sampled, every token that would make the output invalid is masked: its logit is set to minus infinity. The model chooses freely among the rest.
+
+The difficulty is scale and mismatch. Vocabularies have 100,000 to 250,000 entries, and the grammar talks about *characters* while the model produces *tokens*, which are arbitrary byte strings. A token such as `"},{"` crosses four grammar elements at once. A naive check of each token against the grammar at every step takes tens of milliseconds, longer than the model's own step.
+
+---
+
+## 25. From Regular Expressions to Pushdown Automata
+
+### 25.1 Finite-state machines
+
+A regular expression corresponds to a finite-state machine (FSM). Willard and Louf (arXiv 2307.09702), whose method is the basis of Outlines, observed that for each FSM state one can precompute which tokens are allowed: start in the state, feed the token's characters, and see whether the machine survives. At run time, constraining is a table lookup.
+
+Its limits are two. Precomputation for a large schema can take seconds to minutes. And an FSM has no memory, so it cannot match nested brackets of arbitrary depth. Recursive JSON is out of reach.
+
+### 25.2 Jumping ahead
+
+SGLang's paper added a clever trick. In many states only *one* continuation is possible. After `{"na`, a schema with a single field `name` forces `me": "`. A **compressed FSM** merges such chains, and the engine appends the forced characters at once without asking the model. The paper measured a clear gain in throughput for JSON decoding.
+
+Jump-forward decoding lost its importance later. It requires re-tokenization, since the model would have split the characters differently from the way they were appended, and it conflicts with asynchronous scheduling, where the next step is already running when the forced text is discovered. Speculative decoding gives a similar effect: drafts of forced text are nearly always accepted. The code of version 1.0 no longer contains a general jump-forward path.
+
+### 25.3 Context-free grammars
+
+JSON, programming languages, and tool-call formats are context-free. They need a **pushdown automaton** (PDA): an FSM plus a stack that remembers which structures are open. The set of allowed tokens then depends on the whole stack, and there are infinitely many stacks. The table of §25.1 cannot be computed. XGrammar found the way around this.
+
+---
+
+## 26. XGrammar
+
+**XGrammar** (Dong et al., arXiv 2411.15100) comes from the MLC-AI community around CMU. It is a separate project, used by SGLang, vLLM, TensorRT-LLM, and others, and it is the default grammar backend in SGLang.
+
+### 26.1 The key observation
+
+For most tokens, the stack does not matter. Suppose the automaton is inside a JSON string. The token `hello` is allowed whatever encloses the string. The token `\n` is forbidden whatever encloses it. Only a token like `"}` depends on the context, since after the string closes, `}` is legal inside an object and illegal inside an array.
+
+So for each *position in the grammar* (the top of the stack), tokens fall into three classes:
+
+1. **always accepted**, by looking only at the current rule;
+2. **always rejected**, in the same way;
+3. **context-dependent**: the token completes the current rule and continues in whatever encloses it.
+
+Classes 1 and 2 are computed once, at compile time. Class 3 is checked at run time against the real stack. For Llama-3.1 and a JSON grammar, the paper counts **1,134 context-dependent tokens out of 128,000**, less than 1%.
+
+### 26.2 Making it small and fast
+
+- **Adaptive storage.** For each position, only the smallest of three representations is stored: the accepted tokens, the rejected ones, or a bitmap. For the example above, memory falls from 160 MB to 0.46 MB.
+- **Context expansion.** At compile time, XGrammar works out what *can* follow a rule in any of its parents. A token whose remainder fits none of these is rejected in advance, which shrinks class 3 further.
+- **A persistent stack.** Ambiguous grammars need several parallel stacks, and checking a token means trying and undoing. Stacks are stored as a tree with shared parents, so that branching and rolling back only move a pointer. Rollback is also what speculative decoding needs, when a draft is rejected.
+- **Parallel compilation**, and caching of compiled grammars and sub-grammars.
+
+The paper reports up to 100× lower latency per token than earlier solutions for context-free grammars, and end-to-end serving with close to no overhead.
+
+### 26.3 The stack at work
+
+Take the output `[{"a":1` so far. The grammar's stack is *array → object → value → integer*. Consider three candidate tokens:
+
+- `23`: digits continue an integer in any context. Class 1, taken from the precomputed mask.
+- `abc`: letters never continue an integer, and nothing that can follow an integer starts with a letter. Class 2, rejected in advance.
+- `}]`: the token ends the integer, so the check moves up the stack. The integer's parent is a value inside an object, where `}` is legal. This closes the object. Its parent is an array, where `]` is legal. The token is accepted. Had the output been `{"a":1`, the same token would have been rejected at the second character, since nothing would be left that `]` could close.
+
+Only the third kind needs the stack, and the check stops at the first illegal byte. With around a hundred such tokens left after context expansion, the check takes microseconds. The precomputed mask supplies the other 127,900 answers.
+
+### 26.4 The steps
+
+```
+JSON schema / regex / EBNF / structural tag
+   → grammar in a normal form
+   → byte-level pushdown automaton
+   → token masks for every automaton position          (compile time, once per schema)
+   → matcher with stack                               (one per request)
+   → each step: look up mask, check ~1% of tokens, emit a bitmask
+```
+
+---
+
+## 27. A Worked Example
+
+Schema: `{"ok": boolean, "n": integer}`, both required, compact form. The vocabulary contains, among others, `{"`, `ok`, `":`, `true`, `false`, `,"`, `n`, `1`, `42`, `}`, and `true,"`.
+
+| Output so far | Position in the grammar | Allowed tokens (selection) |
+|---|---|---|
+| *(empty)* | start of object | `{`, `{"` |
+| `{"` | first key | `ok`, `o` |
+| `{"ok` | end of key | `"`, `":` |
+| `{"ok":` | boolean value | `true`, `false`, `t`, `f`, `true,"` |
+| `{"ok":true` | after the first value | `,`, `,"` |
+| `{"ok":true,"n":` | integer | `1`, `42`, `-`, … |
+| `{"ok":true,"n":42` | inside the integer | digits, `}` |
+| `{"ok":true,"n":42}` | done | end-of-sequence only |
+
+Three things to notice. In rows 2 and 3, the model has no real choice, and the answer costs a full model step anyway. The token `true,"` in row 4 crosses three grammar elements, and it is allowed because the automaton works on bytes and knows what follows. In row 7, both "more digits" and "close" are legal. The grammar guarantees that the number is an integer, and only the model decides whether it is the *right* integer.
+
+---
+
+## 28. Grammars in the Runtime
+
+**Compilation is asynchronous.** A request with a new schema enters a grammar queue, where a thread pool compiles it. Other requests continue. The compiled result is cached by schema, so the cost is paid once. Common schemas take a few milliseconds, very large ones hundreds.
+
+**Mask computation overlaps with the GPU.** While the GPU runs the forward pass, the CPU advances each matcher with the last token and fills a bitmask per request. The masks are copied to the GPU and applied in one operation to the whole batch, in which every request may have a different grammar or none.
+
+A bitmask for 128,000 tokens has 16 KB. For 200 requests that is 3.2 MB per step, copied over PCIe in about 60 microseconds, so the transfer is not a problem. Filling the masks is: at 20 to 50 microseconds each on one core, 200 masks take 4 to 10 ms. Both XGrammar and the engines therefore use several threads for a batch.
+
+**Interaction with the overlap scheduler.** The mask for step N+1 needs the token of step N. SGLang launches the forward pass first and delays only the *sampling* until the masks are ready. On large models this is invisible. On a small model with a step of 5 ms and a batch with 200 constrained requests, mask computation can dominate. The number of constrained requests per batch, not the vocabulary, is then what costs time.
+
+**Reasoning models** first think in free text. The grammar must stay inactive until the end-of-thinking token. A wrapper around the grammar backend handles this when a reasoning parser is configured. If it is missing, the schema is applied to the thinking phase, and the model is forced to begin its thoughts with `{`.
+
+**Tool calls** use *structural tags*: free text until a trigger such as `<tool_call>` appears, then a schema for the arguments, then free text again. With several tools, the function name selects the schema.
+
+**Speculative decoding.** Each draft position needs its own mask. The matcher advances along the draft, produces a mask per position, and rolls back to the accepted point.
+
+---
+
+## 29. Backends Compared
+
+| | XGrammar | llguidance | Outlines |
+|---|---|---|---|
+| Method | PDA with precomputed masks | Lexer plus Earley parser, masks on the fly | FSM with precomputed masks |
+| Startup per schema | Milliseconds to hundreds of ms | Almost none | Seconds for large schemas |
+| Cost per mask | Very low | Low, around 50 µs on average according to its authors | Very low |
+| Recursion | Yes | Yes | No |
+| Good for | Repeated schemas, high throughput | Many different schemas, each used once | Regular expressions |
+
+Select with `--grammar-backend`. The default is `xgrammar`. If your users bring their own schemas with every request, measure *compile* time in your tests and not only decoding speed, since the ranking may change.
+
+---
+
+## 30. Practical Advice for Schemas
+
+- **Put reasoning before the answer.** Fields are generated in schema order. `{"answer": …, "explanation": …}` forces the model to answer before it has thought. Reverse the order, or let a reasoning model think first.
+- **Describe the format in the prompt too.** The mask removes invalid tokens and does not tell the model what you want. Forced into an unexpected form, a model gives low-probability answers. A study titled *Let Me Speak Freely?* (arXiv 2408.02442) found that strict formats can reduce reasoning performance.
+- **Limit what can run away.** Unbounded strings and arrays let a confused model continue to `max_tokens`, and the result is truncated and invalid JSON. Use `maxLength` and `maxItems` where they are supported.
+- **Check for truncation.** `finish_reason: "length"` means that the output is incomplete, whatever the grammar promised.
+- **Keep schemas stable.** A timestamp or a random key order in the schema makes every request compile a new grammar.
+- **Prefer enumerations to patterns** for small sets of values.
+
+---
+
+## 31. The Frontend Language
+
+### 31.1 The idea
+
+SGLang's name refers to a language embedded in Python for programs that call a model several times:
 
 ```python
+import sglang as sgl
+
 @sgl.function
-def extract_info(s, document):
-    s += sgl.system("You are an information extraction assistant.")
-    s += sgl.user("Document:\n" + document + "\nExtract the fields below.")
-    s += sgl.assistant_begin()
-    s += "Name: " + sgl.gen("name", stop="\n")
-    s += "\nDate: " + sgl.gen("date", regex=r"\d{4}-\d{2}-\d{2}")
-    s += "\nCategory: " + sgl.select("category", ["finance", "legal", "medical", "other"])
+def review(s, essay):
+    s += sgl.system("You are a careful editor.")
+    s += sgl.user("Essay:\n" + essay)
+    forks = s.fork(3)
+    for f, topic in zip(forks, ["clarity", "evidence", "originality"]):
+        f += sgl.user(f"Judge the {topic} in one paragraph.")
+        f += sgl.assistant(sgl.gen("judgment", max_tokens=200))
+    s += sgl.user("Combine these judgments:\n" +
+                  "\n".join(f["judgment"] for f in forks))
+    s += sgl.assistant(sgl.gen("summary") + "\nGrade: " +
+                       sgl.select("grade", choices=["A", "B", "C", "D"]))
 ```
 
-This single program makes several constrained LLM calls sharing the document context. RadixAttention caches the system prompt + document KV (computed once), so each `gen`/`select` extends the shared context cheaply. The `regex` on `date` guarantees a valid date format (XGrammar); the `select` on `category` forces one of four labels, computing only the disambiguating tokens (§17.2). When many documents are processed, the *system prompt* is shared across all (cached once); when the same document is queried repeatedly, the *document* is shared too.
+| Primitive | Meaning |
+|---|---|
+| `gen(name, …)` | Generate text, optionally with `regex`, `json_schema`, or `choices` |
+| `select(name, choices)` | Choose the most probable option by comparing likelihoods |
+| `fork(n)` | Create `n` parallel copies of the state |
+| `system`, `user`, `assistant` | Chat roles |
+| `image`, `video` | Media inputs |
 
-### 17.2 The `select` primitive internals
+### 31.2 How it runs
 
-`sgl.select(name, choices)` forces the model to choose among a fixed set of strings. Naively you'd generate each choice fully and compare likelihoods, but that's wasteful. SGLang's efficient implementation: compute the model's logits and determine which choices remain consistent with the generated tokens so far, advancing only as far as needed to *disambiguate* among the choices. If the choices are `["yes", "no"]`, the very first token usually disambiguates (`yes` vs `no` differ at token 1), so `select` computes essentially one token's logits rather than generating two full words. For choices sharing prefixes (`["cardiology", "cardiovascular"]`), it advances through the shared prefix and disambiguates at the diverging token. This makes discrete classification/choice extremely cheap — a key efficiency for structured programs that do a lot of categorical decisions (routing, classification, multiple-choice). It's a frontend-backend co-design: the frontend knows the choice set, so the backend can compute the minimal logits to decide.
+An interpreter treats the prompt state as a stream. `gen` submits a request and returns at once, and the Python code blocks only when it *reads* a result. Forks therefore run in parallel without any async code. The runtime receives the three judgments together, finds the shared essay in the radix tree, and computes it once.
 
-### 17.3 A tree-of-thought program with fork
+`select` does not generate freely and then compare strings. It computes the probability of each choice given the prefix, reusing the KV of the prefix for all of them.
 
-```python
-@sgl.function
-def tree_of_thought(s, problem):
-    s += sgl.user(problem)
-    s += sgl.assistant("Let me consider several approaches.")
-    forks = s.fork(3)                      # 3 branches sharing the problem context
-    for i, f in enumerate(forks):
-        f += sgl.gen(f"approach_{i}", max_tokens=200)   # each explores independently
-    # join: aggregate in Python
-    best = select_best([f["approach_" + str(i)] for i, f in enumerate(forks)])
-    s += sgl.assistant("Best approach: " + best)
+### 31.3 Where it stands today
+
+The language still ships in `sglang/lang/` and works with local servers and with several commercial APIs. Its role has changed. Most applications now use the OpenAI-compatible API through agent frameworks, and the *runtime* took over what the language used to provide: it finds shared prefixes without being told, and batches whatever arrives. The original insight survived the interface. Programs are trees of calls, and an engine should exploit that.
+
+---
+
+## 32. Program Patterns and Their Sharing
+
+| Pattern | Tree shape | Shared part | Typical hit rate |
+|---|---|---|---|
+| Few-shot evaluation | One trunk, thousands of leaves | Examples | 80–99% |
+| Multi-turn chat | Long chains from a common root | System prompt, own history | 60–90% |
+| Coding agent | Very long chains with short steps | Everything but the last step | 90–98% |
+| Tree of thought | A real tree, branching at each level | All ancestors | 60–90% |
+| Self-consistency (`n` samples) | One node, `n` leaves | The whole prompt | `(n−1)/n` of prompt tokens |
+| RAG, instructions first | Trunk, then documents | Instructions; frequent first documents | 10–60% |
+| RAG, documents in random order | Bush at depth one | Instructions only | 5–20% |
+
+The last two rows contain the most practical lesson. Prefix caching rewards *order*. Retrieval that returns the same five documents in a different order each time gives five different prefixes. Sorting documents by a stable key instead of by score, or putting frequently retrieved ones first, can multiply the hit rate. Test whether answer quality suffers, since some models pay more attention to certain positions.
+
+---
+
+## 33. Two Worked Estimates
+
+### 33.1 Tree of thought
+
+A search with branching factor 3 and depth 4 over a 3,000-token problem statement. Each thought has 150 tokens. The number of model calls is `3 + 9 + 27 + 81 = 120`.
+
+```
+Prompt tokens sent:     Σ over levels d of 3^d · (3,000 + (d−1)·150)
+                        = 3·3,000 + 9·3,150 + 27·3,300 + 81·3,450  = 406,000
+Computed with caching:  3,000 + short instructions per call        ≈   7,000
+Output tokens:          120 · 150                                  =  18,000
 ```
 
-The `fork(3)` creates three branches sharing the problem + preamble KV (computed once, shared via RadixAttention CoW, §7). The three explorations are computed in parallel (the runtime batches them), each adding only its own tokens. Without RadixAttention, the shared context would be recomputed three times. This is the tree-of-thought pattern (File 15 §parallel reasoning) expressed naturally, with the engine providing the efficiency automatically.
+Without caching, the job would be 96% prefill. With it, prefill nearly vanishes, and the time is determined by decoding, which runs in batches of up to 81. The thoughts themselves are in the cache as output of the parent calls and need not be computed again.
+
+### 33.2 RAG
+
+10,000 questions per day over 500 documents of 2,000 tokens. Each prompt has 800 tokens of instructions and 3 documents. Popularity is skewed: the top 20 documents appear in half of all first positions.
+
+- *Instructions only:* `800 / 6,800 = 12%` hit rate.
+- *First document popular (50% of cases):* adds `0.5 · 2,000 / 6,800 = 15%`.
+- *Second document also matches:* requires the same first *and* second, perhaps 10% of cases, 3%.
+
+Total: about 30%, which reduces prefill by the same amount. The documents themselves are repeated far more often than this. The cache cannot use the repetition, because KV at position 5,000 is not valid at position 800. Methods that reuse KV of documents in the middle of a prompt exist in research, and they give up exactness (File 15).
 
 ---
 
-## 18. Cache Tuning in SGLang
+## 34. Radix Tree or Hash Table?
 
-RadixAttention's effectiveness depends on configuration (full methodology File 11):
+| Question | Radix tree (SGLang) | Block hashes (vLLM) |
+|---|---|---|
+| Longest prefix | One walk | One probe per block |
+| Memory for metadata | Per divergence | Per block |
+| Duplicate content | Removed at insertion | Tolerated until the request ends |
+| Order requests by shared prefix | Natural | Needs extra lookups |
+| Evict or protect a whole branch | Natural | Not expressible |
+| Hybrid models | Components on nodes | Separate groups, intersected |
+| Share with external systems | Needs page hashes as well | The same key everywhere |
+| Concurrency and code | Structure to maintain, splits, locks | A dictionary and a list |
 
-- **`--mem-fraction-static`** (default ~0.88): the fraction of GPU memory for static allocation (weights + CUDA graph buffers); the remainder is the KV pool that the radix tree uses. Lower it to give more KV to the cache (more prefix retention, higher hit rate) if weights+graphs leave too little; raise it if you're OOMing on static allocation.
-- **`--max-running-requests`:** concurrency cap (like vLLM's `max_num_seqs`, File 04 §6.2); set to match sustainable KV memory to avoid thrash.
-- **`--chunked-prefill-size`:** chunked-prefill token budget (File 04 §7), radix-tree-aligned where possible.
-- **Cache retention vs eviction pressure:** the larger the KV pool relative to the working set of hot prefixes, the higher the hit rate (the evictor thrashes less, File 03 §31). For workloads with a few large shared prefixes (one system prompt, fixed few-shot set), even a modest pool retains them with high hit rate. For workloads with many distinct prefixes exceeding the pool, the hit rate degrades as the evictor cycles — the same capacity reasoning as any cache.
+**The same event in both designs.** A server holds 5,000 conversations with a common 2,048-token system prompt and 6,000 tokens of history each. Memory pressure requires 20,000 tokens.
 
-The tuning principle: size the static fraction so the KV pool comfortably holds the hot-prefix working set plus active-request KV, and cap concurrency below the memory limit. Monitor the prefix-cache hit rate (logged per request, File 11 §SGLang debug) — a low hit rate on a known prefix-heavy workload signals the pool is too small (raise KV share) or routing is scattering prefixes across replicas (fix routing, §14.2).
+- *vLLM:* the free queue is ordered by the time blocks were released, with tail blocks of each request first. The engine pops 313 blocks from the front. They come from the longest-idle conversations: three of them lose everything except the shared blocks, whose reference count or recent use keeps them at the back.
+- *SGLang:* the leaves are the last turns of all idle conversations. The oldest leaf goes, then its parent, which is the turn before, if that is now the oldest leaf, and so on. After about 20,000 tokens, again three or four of the oldest conversations have disappeared, and the system prompt is untouched, because it is an inner node with thousands of children.
 
----
+The outcome is nearly identical. The difference appears when you want something *else*. "Evict the answer but keep the prompt", "protect everything that belongs to session 42", or "drop the subtree of a retired adapter" are single operations on a tree. On a hash table, each needs a search or additional bookkeeping.
 
-## 19. RadixAttention Overhead Analysis
-
-RadixAttention is not free — its overhead is the price of token-granular, tree-structured reuse, and it's worth understanding when that price is worth paying.
-
-- **Per-request match cost:** `match_prefix` is O(matched_length) tree traversal — cheap, proportional to the prefix found. For a request with no shared prefix, the match fails quickly (no matching child at the root) — minimal cost.
-- **Insert/split cost:** O(inserted_length), and edge splits are O(1) structural operations. Inserting a request's suffix is cheap.
-- **Eviction cost:** O(log n) or O(n) depending on the LRU structure (a priority queue or sorted access-time structure over evictable leaves). Manageable since evictions are bounded by allocation pressure.
-- **Tree metadata memory:** ~200 bytes/node, compact due to radix compression (§9.4) — negligible vs the KV cache.
-- **The break-even:** RadixAttention pays off when the prefix-reuse savings (skipped prefill compute + shared KV memory) exceed the tree-management overhead. For prefix-sharing workloads, the savings are enormous (§2's 40×) and dwarf the overhead. For workloads with *no* sharing (every request a unique prompt), there's no reuse to offset the (small but nonzero) tree overhead, so a simpler scheme (or vLLM's lower-overhead APC) may be marginally faster — which is why benchmarks show SGLang leading on prefix-heavy workloads and roughly tied or behind on prefix-free ones (§16, File 11). The engineering judgment: RadixAttention's overhead is small and its upside is large *when sharing exists*, so it's a strong default for the multi-call, agentic, multi-turn workloads SGLang targets, and a wash for purely independent single-shot requests.
-
----
-
-## 20. XGrammar Compilation, Worked
-
-To make §11 concrete, trace how a JSON schema becomes a runtime mask source. Consider the schema for `{"name": string, "age": integer}`.
-
-1. **JSON schema → EBNF grammar.** The schema is translated to a context-free grammar describing all valid serializations: an object starts with `{`, then the key `"name"` (a string literal), then `:`, then a string value (`"` followed by any non-quote characters followed by `"`), then `,`, then `"age"`, `:`, an integer (a sequence of digits), then `}` — with whitespace allowed between tokens. EBNF rules capture the recursion (strings, numbers) and the structure.
-2. **EBNF → LL(1) parse tables → PDA.** The grammar compiles to a push-down automaton. The stack handles nesting (objects within objects, arrays) that a flat FSM couldn't; the states encode "where in the structure are we" (expecting a key, inside a string value, expecting a digit, etc.).
-3. **Per-state token masks.** For each PDA state, XGrammar precomputes which vocabulary tokens are valid. In the "expecting the opening brace" state, only tokens that start with `{` (possibly with leading whitespace) are valid — a small mask. In the "inside a string value" state, most tokens are valid (any text), except those containing an unescaped `"` that would close the string prematurely. In the "expecting a digit for age" state, only tokens that are digits (or continue a number) are valid. These masks are bitvectors over the 128K vocabulary, precomputed once.
-4. **Runtime.** As the model generates, the `GrammarMatcher` tracks the PDA state. After each token, it advances the PDA (pushing/popping the stack as structure opens/closes) and the next step's mask is the precomputed mask for the new state — an O(1) lookup. The sampler applies it (zeroing invalid tokens) before sampling (§11.6). The result is guaranteed-valid JSON conforming to the schema, at <1% overhead.
-
-The subtlety XGrammar handles well is the **tokenizer-grammar mismatch**: the grammar is defined over characters/bytes, but generation is over subword tokens. A single token might be `","` (comma) or `"name\":` (multiple grammar terminals in one token) or part of a longer string. XGrammar reconciles the byte-level PDA with the token vocabulary so that the per-token masks correctly reflect which *tokens* keep the output grammar-valid — a nontrivial alignment that naive FSM-over-characters approaches get wrong or slow.
+SGLang computes chained page hashes for L3 and events, and vLLM adds features such as cache-aware admission windows. The two designs borrow from each other. For the hit rate of ordinary chat traffic, the data structure hardly matters. Memory size, page size, routing, and eviction order do.
 
 ---
 
-## 21. Related Prefix-Sharing Systems
+## 35. Overhead
 
-RadixAttention is the most general automatic prefix-sharing scheme, but it sits among related ideas worth knowing (some predate or parallel it):
-
-- **Prompt Cache** (Gim et al.): precompute and cache KV for *reusable prompt modules* (e.g. a document, a set of instructions) so they can be assembled into prompts without recomputation. More manual/structured than RadixAttention's automatic matching, but similar spirit.
-- **Hydragen** (Juravsky et al., arXiv 2402.05099): optimizes attention *computation* for shared prefixes by decomposing attention into a shared-prefix part (computed once, batched efficiently as a large GEMM) and a per-sequence suffix part. This is complementary to RadixAttention: RadixAttention reuses the shared *KV storage*; Hydragen makes the *attention over* that shared prefix more efficient (turning many sequences' attention-over-the-same-prefix into one batched operation). Combining shared-KV storage with shared-prefix attention computation is the full optimization.
-- **ChunkAttention / Cascade Inference:** similar ideas of sharing prefix KV and optimizing the attention over shared vs unique portions.
-- **vLLM APC** (File 03 §6): the hash-based, block-granular linear-prefix counterpart (§8).
-
-The conceptual landscape: prefix sharing has two halves — *storage* reuse (don't store/recompute shared KV: RadixAttention, APC, Prompt Cache) and *compute* reuse (don't redundantly compute attention over the shared prefix for each sequence: Hydragen, cascade/chunk attention). RadixAttention is the leading storage-reuse mechanism; the compute-reuse optimizations layer on top. SGLang and vLLM have both explored combining them. Knowing this distinction clarifies that "prefix caching" can mean reusing KV *storage*, reusing attention *compute*, or both — and the biggest wins combine the two.
+- **Per request:** one match, one or two insertions, and lock changes, together a few hundred microseconds for typical lengths in Python and less in the Rust core. In the paper's measurements, managing the tree took **less than 0.3%** of total time, which is why caching is on by default.
+- **Per step:** nothing for running requests.
+- **Memory:** a node costs roughly a kilobyte including Python overhead, plus 8 bytes per token for indices. A tree with 100,000 nodes and 10 million tokens needs under 200 MB of host memory.
+- **When it hurts:** very high request rates with short prompts and no sharing. If your traffic has no common prefixes at all, `--disable-radix-cache` saves a little CPU time. It also saves the state-checkpoint slots on hybrid models, which can matter more.
 
 ---
 
-## 22. Correctness Edge Cases
+## 36. Observability
 
-RadixAttention's token-granular, tree-structured sharing introduces edge cases the implementation must handle (analogous to vLLM's, File 03 §35):
+| Signal | Meaning |
+|---|---|
+| `sglang:cache_hit_rate` | Share of prompt tokens found in the cache |
+| `sglang:token_usage` | Share of the KV pool in use by running requests |
+| `sglang:full_token_usage`, `sglang:window_token_usage`, state usage | The same per component on hybrid models |
+| `sglang:num_running_reqs`, `sglang:num_queue_reqs` | Load |
+| `sglang:uncached_prompt_tokens_histogram` | How much each request really computes |
+| `sglang:storage_prefetch_hit_tokens_total`, `sglang:hicache_backup_tokens_total` | L3 benefit and write traffic |
+| `cached_tokens` in the response | Hit for one request (with `--enable-cache-report`) |
+| Log line `Prefill batch … #new-token, #cached-token` | Hit per batch |
 
-- **Position IDs:** a request reusing a `p`-token cached prefix must assign its suffix positions starting at `p` (File 02 §19) — the cached KV was rotated (RoPE) for positions `0..p−1`. Mis-positioning the suffix corrupts attention. The `num_computed_tokens = p` from the match drives this.
-- **Sliding-window interaction:** for SWA models (File 02 §2.5), cached prefix KV outside the current window must not be served as a valid match for positions that can't attend to it. The tree and the window logic must agree on validity.
-- **LoRA / multimodal keys:** requests using different LoRA adapters or different images must not share a prefix node even if their text tokens match — the adapter/image must be part of the cache key (File 03 §25.2's analog), or one request's KV (adapter-modified) would wrongly serve another.
-- **Eviction of in-use nodes:** a node with `ref_count > 0` (an active request reading it) must never be evicted — the lock/pin prevents this. A bug here frees KV mid-use → corruption.
-- **Edge split correctness:** splitting an edge must correctly partition the node's KV blocks between the new parent and child, preserving each request's view of its KV. An off-by-one in the split position corrupts the boundary token's KV.
-- **Concurrent modification:** the tree is mutated by the scheduler each step (insert, evict, ref-count changes) while requests read it; the operations must be consistent (the scheduler is single-threaded per File 09, which simplifies this — all tree mutations happen in the scheduler's loop, avoiding concurrent-modification races).
-
-These are the RadixAttention analogs of File 03's block-manager invariants: ref-count accuracy, position/cache consistency, key completeness (adapter/image), and safe eviction. Violations manifest as silent KV corruption (wrong tokens, not crashes) — the hardest inference bugs to diagnose, which is why the tree operations are among SGLang's most carefully tested code.
-
----
-
-## 23. Modeling the Cache-Hit Benefit
-
-Quantify RadixAttention's effect on a concrete few-shot workload to build intuition for when it dominates. Suppose a classification service: a 1,800-token few-shot prompt (instructions + 10 labeled examples) shared by every request, plus a ~60-token item to classify, generating a ~5-token label.
-
-**Without RadixAttention** (independent requests): each request prefills `1800 + 60 = 1860` tokens and decodes 5. At 500 requests, prefill work ≈ `500 × 1860 ≈ 930,000` token-computations.
-
-**With RadixAttention** (few-shot prompt cached after the first request): the 1,800-token few-shot prompt is computed once and cached; each subsequent request reuses it and prefills only its 60-token item. Prefill work ≈ `1800 + 500 × 60 ≈ 31,800` token-computations — a **~29× reduction** in prefill compute. Since prefill is compute-bound (File 01 §3), this frees ~29× of the prefill GPU time for more throughput, and the few-shot KV is stored once (not 500×), freeing memory for more concurrent decodes. The end-to-end throughput gain depends on the prefill/decode mix, but for this prefill-dominated, heavy-sharing workload it is large — easily 2–5× aggregate throughput, consistent with the paper's results (§16).
-
-**Hit-rate sensitivity:** this assumes the few-shot prompt stays cached (high hit rate). If the KV pool is too small to retain it under load (many distinct prefixes competing), the evictor cycles and the hit rate drops, eroding the benefit (§18). The benefit is therefore `≈ hit_rate × (shared_prefix_fraction)` of the prefill — maximized when the hot prefixes fit comfortably in the pool. This is why sizing the KV pool to hold the working set of hot prefixes (§18) is the key tuning lever for prefix-heavy workloads, and why cluster routing must concentrate prefixes on replicas (§14.2) so each replica's pool sees a small enough working set to retain them.
+Enable the endpoint with `--enable-metrics`. The hit rate of one worker says little if the router is bad, so compare workers with each other and with the ideal value from §20.
 
 ---
 
-## 24. Cache-Aware Scheduling: Benefit and Risk
+## 37. Tuning
 
-SGLang's scheduler can use the prefix-hit length to *prioritize* cache-warm requests (§10.1), which has a subtle trade-off.
-
-**Benefit:** cache-warm requests are cheap (little prefill compute), so running them first maximizes throughput — you complete many cheap requests quickly. Sorting the batch by prefix-hit length and favoring high-hit requests can raise aggregate throughput on prefix-sharing workloads.
-
-**Risk — starvation and fairness:** if the scheduler always favors cache-warm requests, a cache-*cold* request (a new, unique prompt with no cached prefix) could be repeatedly deprioritized behind a stream of cache-warm ones, starving it. This is the cache-aware analog of priority starvation (File 04 §8.2). Mitigations: bound how much cache-warmth can reorder admission, age cold requests up in priority over time, or use cache-awareness as a tiebreaker within FCFS rather than as the primary order. The right balance depends on the workload and SLOs — pure throughput maximization favors aggressive cache-aware ordering; latency fairness favors tempering it.
-
-**Interaction with routing:** at the cluster level, prefix-cache-aware routing (§14.2) concentrates a prefix on one replica, which raises that replica's hit rate but can *imbalance load* (the replica holding a hot prefix gets more traffic). So both intra-engine cache-aware scheduling and inter-engine cache-aware routing trade cache locality against load balance and fairness — the same tension at two levels. Production systems tune this balance (consistent hashing with bounded loads for routing, tempered cache-awareness for scheduling) to capture most of the cache benefit without severe imbalance or starvation.
-
----
-
-## 25. The Runtime Interpreter
-
-The frontend program (§12) is executed by SGLang's interpreter on the runtime. Understanding the execution clarifies the program-awareness.
-
-When a `@sgl.function` runs, the interpreter walks the program, issuing each `gen`/`select`/`fork` as an operation on the runtime. The runtime maintains the program's state (the accumulating prompt `s`) and, crucially, sees the *structure*: it knows when calls share a prefix (the accumulating `s`), when branches fork (independent continuations), and when calls from different program instances have the same structure. This structural knowledge feeds three optimizations:
-
-1. **RadixAttention reuse:** each `gen` call's prompt is matched against the radix tree; the shared accumulating prefix is reused automatically (the interpreter doesn't even need to know about caching — the backend matches the tokens).
-2. **Parallelization of independent work:** `fork` branches are independent, so the runtime can compute them concurrently (batched), rather than sequentially.
-3. **Structural batching across instances:** multiple users running the same program (e.g. the extraction program of §17.1 on different documents) produce calls with the same structure at the same program points; the runtime batches these across users (§12.3), even though the users are independent requests.
-
-The interpreter thus turns a high-level program into an optimized schedule of batched, cache-reusing LLM calls. This is the concrete realization of "program-aware execution" — the runtime exploits the program graph that the DSL exposes, which a request-level engine (seeing only opaque independent requests) cannot. For a developer, this means writing natural multi-call programs and getting the batching, caching, and parallelization for free; for the system, it means the structure is available to optimize rather than hidden behind an API boundary.
-
-### 25.1 Structural batching, worked
-
-Suppose 50 users each call `extract_info(document_i)` (§17.1) concurrently. Each program does: system prompt → user(document) → `gen(name)` → `gen(date)` → `select(category)`. The runtime sees that all 50 are at the same program point (`gen(name)`) at roughly the same time, with the same system-prompt prefix (shared via RadixAttention) and different documents. It batches the 50 `gen(name)` calls into one forward pass (the system prompt shared, the 50 documents as the varying part), then the 50 `gen(date)` calls, then the 50 `select(category)` calls. This is more efficient than 50 independent requests' opportunistic continuous batching because the runtime *knows* the calls align structurally and can batch them deliberately with maximal prefix sharing. The result: 50 structured extractions run almost as efficiently as one, sharing the system prompt and batching each step — the payoff of frontend-backend co-design.
+1. **Measure first.** What is the hit rate, and what could it be?
+2. **Fix the prompts.** Stable content first (File 07 §4.1). This costs nothing and often gives the largest gain.
+3. **Fix the routing.** Several workers need `cache_aware` or sessions.
+4. **Give the pool memory.** Raise `--mem-fraction-static` until about 5 to 8 GB remain free after startup, and use an FP8 KV cache.
+5. **Add HiCache** if the working set exceeds GPU memory and §20 says that loading pays.
+6. **Then consider policies.** `lpm` for batch jobs with heavy sharing, `uniboost` for mixed prompt sizes, session caching for agents with long tool calls, `tlru` for strict tail targets.
+7. **For hybrid models,** watch both pools, and consider unified memory.
 
 ---
 
-## 26. Hierarchical and Tiered Radix Caching
+### 37.1 A tuning session (illustrative)
 
-Just as vLLM extends KV to a CPU swap tier (File 03 §8) and external stores (File 03 §28), RadixAttention can be extended to a memory hierarchy. The radix tree's KV need not all live in GPU HBM: cold-but-valuable prefixes (recently evicted from GPU, or large shared prefixes used periodically) can be **offloaded to CPU RAM** (or SSD/distributed store), keeping the tree structure as the index while the KV data tiers down. A prefix hit on a CPU-resident node triggers a swap-in (PCIe transfer) rather than a recompute — worthwhile when the swap-in is cheaper than recomputing the prefix's KV (the same swap-vs-recompute trade as File 03 §9, applied to cached prefixes). This **hierarchical radix cache** raises the effective cache capacity (more prefixes retained, higher hit rate) at the cost of swap-in latency for cold hits. It's especially valuable for workloads with a large working set of hot prefixes that exceed GPU capacity (many distinct documents in RAG, many system prompts in a multi-tenant deployment) — the GPU holds the hottest, CPU/SSD holds the warm tail, and the tree indexes all of them. SGLang and the broader ecosystem (LMCache-style external KV, File 03 §28) have moved toward such tiered caching; it's the RadixAttention analog of treating KV as a managed, relocatable resource across a memory hierarchy.
+A team serves a coding agent on two 8-GPU servers with a 70B model, two workers per server. The P95 of TTFT is 6 seconds, and the target is 2.
 
----
+1. *Measure.* `cache_hit_rate` is 0.41. Sessions have 25 turns on average, so about 0.92 is possible.
+2. *Prompts.* Two consecutive prompts of one session are compared token by token. They differ at position 212: the system prompt contains the current time to the second. After moving it to the last message, the hit rate is 0.58.
+3. *Routing.* The load balancer is round-robin over four workers. With `sgl-router` and `cache_aware`, the hit rate rises to 0.79, and P95 falls to 2.9 s.
+4. *Memory.* `available_gpu_mem` in the startup log shows 14 GB unused. `--mem-fraction-static` goes from 0.82 to 0.90, and the KV cache to FP8. The pool more than doubles. Hit rate 0.86, P95 2.2 s.
+5. *Pauses.* The remaining misses are sessions that waited more than three minutes, usually for a test run. HiCache with `--hicache-ratio 4` keeps them on the host. Hit rate 0.91, P95 1.4 s.
 
-## 27. RadixAttention and Speculative Decoding
-
-Speculative decoding (File 12) interacts with RadixAttention because both touch the KV cache and the per-step token accounting. The draft model's proposed tokens and the target's verification extend the request's path in the tree; accepted tokens' KV is inserted, rejected tokens' speculative KV is discarded. The prefix reuse still applies — a speculative request reuses its cached prefix like any other, computing/speculating only the suffix. SGLang supports EAGLE-style speculative decoding (File 12) alongside RadixAttention; the combination compounds their benefits (prefix reuse cuts prefill, speculation cuts decode steps). The implementation care is in the tree updates under speculation's variable accepted-token count (File 04 §19) — only accepted tokens' KV becomes part of the permanent cached path; the rest is transient. The two optimizations are largely orthogonal (one reuses shared prefix KV, the other amortizes weight reads across multiple verified tokens), so they stack.
-
----
-
-## 28. Grammar Engines Compared: XGrammar, Outlines, lm-format-enforcer
-
-XGrammar is one of several constrained-decoding backends; knowing the landscape helps (File 02 §10, File 07 §12):
-
-- **Outlines** (Willard & Louf): compiles regex/JSON-schema to an FSM and precomputes per-state allowed-token masks. Efficient for regular languages; the FSM model is simpler than a PDA but cannot natively express the full recursion of arbitrary CFGs (deeply nested structures). Widely used and integrated into vLLM.
-- **lm-format-enforcer:** another schema-enforcement library, token-by-token validity checking with a focus on broad format support.
-- **XGrammar:** PDA-based (handles true CFGs, nested/recursive structures), with aggressive mask precomputation and the adaptive mask cache for <1% overhead (§11). Generally the fastest for complex/nested schemas and adopted across engines (SGLang natively, vLLM as a backend option).
-
-The trade-offs: FSM-based engines (Outlines) are simple and fast for regular constraints (regex, flat JSON); PDA-based XGrammar handles the recursive structures (nested objects, balanced grammars) that FSMs approximate awkwardly, at comparable or better speed due to its precomputation. For production JSON/tool-calling, XGrammar's combination of correctness (true CFG support) and speed (near-zero overhead) made it influential. The engine choice is usually exposed as a backend flag (`--guided-decoding-backend`), and for most JSON-schema workloads any of them works, with XGrammar preferred for complex schemas and lowest overhead.
+Prefill work fell from 59% of all prompt tokens to 9%, a factor of more than six, without a new GPU. The first step cost one line in the application. The order of the steps is typical: *prompt, routing, memory, tiers, policies.*
 
 ---
 
-## 29. A Deeper vLLM Comparison
+## 38. Pitfalls and Correctness
 
-Beyond the table in §8, the SGLang/vLLM comparison on prefix handling reflects a philosophical difference (File 17 for the full engine comparison):
+**Weights changed, cache kept.** After a weight update, all cached KV is stale. Call `/flush_cache`, or use the update API, which does it for you. Flushing works only when nothing is running.
 
-- **vLLM** treats requests as independent and adds prefix caching (APC) as an *optimization* on top of a request-level engine — block-granular, hash-based, linear-prefix. It's simple, low-overhead, and excellent for the common shared-system-prompt case, and it integrates cleanly with vLLM's broad model/feature support.
-- **SGLang** treats *programs* as the unit and builds the engine *around* fine-grained reuse — token-granular, tree-structured RadixAttention, plus a program-aware frontend that exposes structure for batching and the structured-output engine for cheap constraints. It's a more specialized, more powerful design for multi-call/structured workloads.
+**Hit rate drops to zero after an upgrade.** The chat template or tokenizer changed, so the same conversation produces different tokens. For L3, the same happens after changing page size, KV dtype, or TP layout, since these are part of the key.
 
-Neither is universally better. For high-QPS chat with one system prompt and independent requests, vLLM's APC captures most of the benefit at lower overhead, and vLLM's broader ecosystem (model support, quantization breadth, community) is an advantage. For agentic, multi-turn, few-shot, tree-of-thought, and structured-output-heavy workloads — the multi-call programs SGLang was designed for — RadixAttention's token-granular tree reuse, structural batching, and XGrammar give SGLang a real edge. The two have also converged: vLLM adopted XGrammar as a guided-decoding backend and improved its prefix caching; SGLang broadened its model support and serving features. The choice is increasingly workload-driven rather than capability-driven, which is the healthy result of two strong designs cross-pollinating (File 17, File 20 §competitive dynamics).
+**Answers differ slightly with caching on.** The shape of a prefill batch affects rounding. This is normal in small amounts. SGLang has a deterministic mode with batch-invariant kernels for cases that require exact equality.
 
----
+**Memory seems to leak.** `token_usage` excludes evictable cache. If it stays high with no running requests, look for sessions left open or streaming inputs that never finish.
 
-## 30. Eviction Policy in Depth
+**Partial pages.** The tokens after the last full page of a prompt are recomputed for every follow-up. With 128-token pages and very short turns, this is a visible share of the work.
 
-The LRU-leaf-first eviction (§4.3) deserves elaboration because it determines the cache's effectiveness under pressure. The policy must answer: when the pool is full and we need `k` blocks, which nodes' KV do we reclaim?
+**One tenant floods the cache.** A batch job with 100,000 unrelated documents pushes out everyone's conversations. LRU cannot tell the difference. Give the job its own worker, run it with low priority under the `priority` eviction policy, or use `slru`, which protects content that has been hit before.
 
-- **Eligibility:** only nodes with `ref_count == 0` (no active request using them) and not pinned. In-use nodes are protected (evicting them would corrupt live requests).
-- **Leaf-first:** among eligible nodes, prefer leaves (deepest, most-specific KV). Interior nodes are shared by more descendants/sessions and are more valuable to retain. An interior node becomes eligible only after all its children are evicted (it becomes a leaf).
-- **LRU among eligible leaves:** pick the least-recently-accessed eligible leaf. Recency is a good proxy for future reuse (a prefix used recently is likely used again soon — temporal locality).
+**Cancelled requests.** When a client disconnects during prefill, the finished chunks remain valid and can go into the tree. When it disconnects during decoding, the generated tokens can as well. A user who presses "stop" and rephrases the question therefore still benefits from the cache.
 
-Implementing this efficiently requires tracking eligible leaves in a structure ordered by access time (a priority queue or an intrusive LRU list of evictable leaves), so the least-recently-used eligible leaf is found in O(log n) or O(1). As leaves are evicted, their parents may become eligible (newly leaves) and are added to the structure. The policy elegantly captures the value hierarchy: hot shared prefixes (high, frequently accessed, often ref>0) are retained; cold specific tails (deep leaves, ref=0, old) are reclaimed first. 
-
-**Alternative policies** are possible — e.g. weighting by subtree size (retain prefixes that, if evicted, would cost more to recompute) or by hit frequency (LFU rather than LRU). LRU-leaf-first is a strong, simple default that matches the temporal locality of most workloads (recently-used prefixes recur). The policy interacts with the workload: for a few stable hot prefixes (one system prompt), almost any policy retains them; for many competing prefixes exceeding capacity, the policy's quality determines the hit rate, and leaf-first LRU's bias toward retaining shared interior nodes is well-suited to the tree-structured sharing RadixAttention targets.
+**Retraction.** If memory runs out during decoding, SGLang withdraws requests (its word for preemption) and puts them back into the queue. Their KV stays in the tree as long as it can, so a quick return is cheap. Frequent retraction means that admission is too optimistic: raise `--schedule-conservativeness`.
 
 ---
 
-## 31. Observability and Tuning Signals
+## 39. Configuration Reference
 
-RadixAttention exposes signals an operator monitors (File 11 §SGLang debug):
-
-- **Prefix-cache hit rate:** the fraction of prompt tokens served from the cache (logged per request and aggregated). The headline metric for prefix-heavy workloads — a low hit rate on a known-shared-prefix workload signals an undersized KV pool (§18) or prefix-scattering routing (§14.2).
-- **Tree size / node count / cached tokens:** how much is cached; useful for capacity reasoning.
-- **Eviction rate:** high eviction means the working set exceeds the pool (the cache is thrashing) — raise the KV share (`--mem-fraction-static` lower) or reduce concurrency.
-- **KV pool utilization:** like vLLM's `gpu_cache_usage_perc` (File 03 §22), the occupancy gauge.
-
-The tuning loop: measure the hit rate on the real workload; if it's lower than the workload's inherent sharing would allow, the pool is too small (give RadixAttention more KV memory) or prefixes are scattered across replicas (fix routing). The hit rate directly drives the prefill-compute savings (§23), so it's the metric most worth optimizing for prefix-sharing deployments — the difference between RadixAttention delivering its ~29× prefill reduction and delivering little.
-
----
-
-## 32. Key Takeaways
-
-1. **RadixAttention solves the multi-call problem:** automatic, fine-grained KV reuse across requests/calls that share prefixes (chat, few-shot, RAG, tree-of-thought, agents), where naive engines wastefully recompute shared KV.
-2. **A radix tree (compressed trie) over token sequences** is the data structure: paths are cached token sequences, nodes hold KV, edge-splitting enables token-granularity matching, and reference counting + leaf-first LRU manage sharing and eviction.
-3. **The algorithm is automatic:** match the longest cached prefix, reuse its KV, compute only the suffix, insert the result. No explicit cache API — sharing emerges from the tree.
-4. **Token-granularity + tree structure** distinguish it from vLLM's block-granular, hash-based, linear APC — more powerful for complex multi-session sharing, at modestly higher overhead (a wash when there's no sharing).
-5. **XGrammar** makes structured output (JSON, regex, CFG) near-free via PDA compilation and precomputed per-state token masks — <1% overhead vs 5–15% for naive FSM-per-step — making reliable function calling and JSON APIs the default.
-6. **The frontend DSL** exposes program structure (`gen`, `select`, `fork`), enabling program-aware optimizations — RadixAttention reuse, parallelized forks, and structural batching across users running the same program — that request-level engines can't see.
-7. **The whole is co-designed:** frontend exposes structure → RadixAttention reuses shared KV → XGrammar constrains output cheaply → the scheduler batches structurally. This integrated design is SGLang's defining characteristic and its edge on multi-call, structured, agentic workloads.
-
-RadixAttention is to SGLang what PagedAttention is to vLLM — the foundational idea the engine is built around. Both rest on sub-request KV addressing and reference-counted sharing (File 03 §14); RadixAttention adds the tree-structured, token-granular policy and the program-aware frontend that exploit it. For the growing universe of multi-call LLM programs, it is the mechanism that turns "many redundant calls" into "shared computation," which is exactly the efficiency that makes agentic and structured LLM applications economical at scale.
+| Option | Default | Notes |
+|---|---|---|
+| `--page-size` | Chosen for the backend | Larger for some kernels and for storage |
+| `--schedule-policy` | `fcfs` | §11.3 |
+| `--schedule-conservativeness` | 1.0 | Higher means fewer retractions |
+| `--radix-eviction-policy` | `lru` | §13; parameters through `--radix-eviction-policy-config` |
+| `--disable-radix-cache` | off | |
+| `--radix-cache-backend` | automatic | Python or Rust tree |
+| `--enable-session-radix-cache` | off | With `session_id` in requests |
+| `--hybrid-cache-checkpoints-level` | 2 | Hybrid models |
+| `--mamba-full-memory-ratio` | by model | State pool against KV pool |
+| `--enable-unified-memory` | off | One arena, hybrid models only |
+| `--enable-hicache` | off | L2 |
+| `--hicache-ratio`, `--hicache-size` | automatic | Host size; `size` is in GB *per rank* |
+| `--hicache-write-policy` | see §19.2 | |
+| `--hicache-storage-backend` | none | L3 |
+| `--hicache-storage-prefetch-policy` | see §19.1 | `timeout` for production |
+| `--grammar-backend` | `xgrammar` | |
 
 ---
 
-## 33. Appendix: Source Pointers
+## 40. Frequently Asked Questions
 
-- **Paper:** Zheng et al., *"SGLang: Efficient Execution of Structured Language Model Programs,"* arXiv 2312.07104 (RadixAttention, frontend, co-design).
-- **XGrammar:** Zheng et al., arXiv 2411.15100 (PDA compilation, precomputed masks).
-- **Codebase:** `sglang/srt/mem_cache/` (radix tree, `RadixCache`, token/KV pools); `sglang/srt/managers/scheduler.py` (cache-aware scheduling, continuous batching); `sglang/srt/constrained/` (grammar integration); the frontend DSL under `sglang/lang/` (`@sgl.function`, `gen`, `select`, `fork`, the interpreter).
-- **Related:** Hydragen (arXiv 2402.05099, shared-prefix attention compute), Prompt Cache, ChunkAttention/Cascade Inference (prefix-sharing variants), Outlines and lm-format-enforcer (alternative grammar backends).
+**Do I have to use the frontend language to benefit from RadixAttention?** No. Every request to any API goes through the tree.
 
-To trace RadixAttention execution: a request arrives → scheduler runs `RadixCache.match_prefix` → reuse matched KV (ref++), allocate suffix tokens → build batch → forward pass (prefill suffix attending over cached prefix) → generate, extending the tree → on completion, ref-- (eligible for leaf-first LRU eviction). For the frontend: `@sgl.function` → `Program` → `Interpreter` issues `gen`/`select`/`fork` on the `Runtime` → structural batching + RadixAttention reuse + XGrammar masking → optimized execution. Each step maps to a section above; together they realize SGLang's thesis that *structured LLM programs deserve a structured execution engine* — File 09 details that engine's runtime architecture (processes, communication, attention backends, CUDA graphs) that makes RadixAttention and the frontend run fast.
+**Does it help with a single user?** Yes, across turns and across retries.
 
----
+**Can two different models share a cache?** No. KV is specific to weights, dtype, and layout.
 
-## 34. A Worked RAG Example
+**Is a longer common prefix always better?** For cost, yes. For quality, a bloated system prompt still costs decode time, since every step reads its KV.
 
-RAG (retrieval-augmented generation) is a paradigmatic RadixAttention beneficiary, worth tracing. A RAG service has a fixed system prompt, retrieves documents per query, and generates an answer grounded in them.
+**What happens with `n = 8`?** Eight requests, one prompt computation, and seven hits, with the last page computed for each.
 
-**Prompt structure:** `[system prompt (500 tok)] [retrieved doc A (1000 tok)] [retrieved doc B (800 tok)] [user question (50 tok)]`.
+**Why is my second request slower than expected although it hit?** Look at queue time, and at the size of the uncached remainder, which includes a partial page.
 
-- The **system prompt** is shared by *every* request → cached once, reused always (a high node in the tree, ref-counted by all sessions).
-- **Documents** are shared by requests that retrieve the same document. In RAG, popular documents are retrieved for many queries; the first query to retrieve doc A computes its KV, and subsequent queries retrieving doc A reuse it. The radix tree captures this: `[system][docA]` becomes a shared path for all queries using doc A.
-- The **question** is unique per request → computed fresh.
+**Can I pin a system prompt?** Not permanently. If it is used regularly, LRU keeps it. Otherwise give its requests a high priority with the `priority` eviction policy, keep a session open, or send a small request from time to time.
 
-Without RadixAttention, every query recomputes the full `500 + 1800 + 50 = 2350` tokens. With it, a query retrieving already-cached docs computes only the ~50-token question (plus any not-yet-cached doc) — a huge saving when documents recur. The catch: the document *order* matters for caching (attention is causal, so `[docA][docB]` and `[docB][docA]` produce different KV — File 03 §6.2's chained-hash insight applies). To maximize hits, RAG systems can canonicalize document order (e.g. by document ID) so the same set of documents always produces the same prefix. This is a place where understanding RadixAttention informs *application* design: ordering retrieved documents consistently turns them into cacheable shared prefixes. SGLang's token-granular tree handles the partial matches (a query sharing only docA, not docB, with a cached path matches `[system][docA]` and computes from docB onward) more gracefully than block-granular APC. RAG is thus a workload where RadixAttention's design directly shapes both engine efficiency and application prompt-construction strategy.
+**Which is better for agents, SGLang or vLLM?** Both cache well. SGLang has more policies for sessions and tail latency and an integrated storage hierarchy. vLLM has a wider choice of connectors and a simpler core. Test with recorded agent traffic, *including the pauses between turns*, because those decide which content survives.
 
 ---
 
-## 35. The SGLang Router and Cluster Deployment
+## 41. Results and History
 
-For multi-replica SGLang deployments, the **SGLang router** provides prefix-cache-aware load balancing (the cluster-level complement to per-replica RadixAttention, §14.2). It tracks (approximately) which prefixes are cached on which replicas and routes requests to maximize cache hits while balancing load. The router uses prefix matching (a cluster-level analog of the radix match) to decide affinity: a request sharing a prefix with a recently-routed request goes to the same replica (where that prefix is likely still cached), while load-balancing constraints prevent any one replica from being overloaded. This turns the fleet's collective KV cache into something closer to a shared cache, capturing RadixAttention's benefit across replicas rather than only within one. Combined with the hierarchical caching of §26, a large-scale SGLang deployment can retain a substantial working set of hot prefixes across GPU, CPU, and routing, serving prefix-heavy workloads (agents, multi-turn chat, RAG at scale) with high aggregate cache-hit rates. This cluster architecture — cache-aware router + per-replica RadixAttention + tiered KV — is how SGLang's prefix-reuse advantage scales from a single engine to a production fleet (File 19, File 20).
+The paper evaluates agent, reasoning, few-shot, and retrieval workloads and reports **up to 6.4× higher throughput** and up to 3.7× lower latency than the systems of the time. Hit rates ranged from 50% to 99%, and cache-aware scheduling reached on average 96% of the optimal hit rate. In production at Chatbot Arena, a single worker per model saw hit rates of 52.4% for LLaVA-Next-34B and 74.1% for Vicuna-33B, and time to first token fell by a factor of 1.7 on average.
 
----
+Keep the conditions in mind when you quote these numbers. The baselines had no automatic prefix caching at all. Today every serious engine has it, and a current vLLM would close most of that gap on the same workloads. What remains unique to the paper is the idea that sharing should be automatic, and it has won everywhere, including in the price lists of commercial APIs.
 
-## 36. When to Choose SGLang (Decision Guide)
-
-Synthesizing the comparisons (§8, §29) into practical guidance:
-
-- **Choose SGLang when** the workload is multi-call/structured: agentic loops, multi-turn chat with long histories, few-shot-heavy classification/extraction, RAG with recurring documents, tree-of-thought/parallel reasoning, or heavy structured output (JSON/tool calling at scale). These exercise RadixAttention's token-granular tree reuse, structural batching, and XGrammar — SGLang's strengths.
-- **Choose vLLM when** the workload is independent single-shot requests, or when you need its broadest-in-class model support, quantization breadth, or the largest community/ecosystem — and when a single shared system prompt (handled well by APC) is the extent of the sharing.
-- **Either works well for** general OpenAI-API chat serving; both have continuous batching, prefix caching, chunked prefill, CUDA graphs, and strong performance, and they've converged substantially. Benchmark on your specific workload (File 11) — the prefix-sharing fraction is the key discriminator.
-
-The honest summary: the engines are both excellent and increasingly similar; the workload's *structure* (independent requests vs multi-call programs with shared context and structured output) is what tips the choice. RadixAttention and the program-aware frontend are SGLang's differentiators, most valuable exactly when that structure is present and most dispensable when it isn't. For the trajectory of LLM applications toward agents and structured, multi-step interactions (File 20 §future), the kind of efficiency RadixAttention provides is becoming more central, which is why its ideas — automatic fine-grained KV reuse and program-aware execution — are influential well beyond SGLang itself.
+Milestones since then: XGrammar integration and the overlap scheduler (late 2024), HiCache (2025), tree variants for sliding-window and recurrent models (2025), the unified tree, session caching, and unified memory (2026), and version 1.0 (1 December 2026).
 
 ---
 
-## 37. Inference-Engineer FAQ
+## 42. Key Takeaways
 
-**Q: My multi-turn chat gets slower every turn even with SGLang. Why?** Likely a cache miss each turn — the client may be re-sending the conversation in a way that doesn't match the cached path (e.g. reformatting, changing whitespace, or the chat template producing different tokens). Verify the resent prompt's tokens exactly extend the prior path (RadixAttention matches *tokens*, so any reformatting breaks the match). Also check the KV pool is large enough to retain the conversation between turns (§18) and that routing sends the session's turns to the same replica (§14.2/§35).
-
-**Q: RadixAttention isn't helping my workload.** If requests don't share prefixes (every prompt unique), there's nothing to reuse — RadixAttention's overhead is then pure cost (§19), and the workload simply isn't a prefix-sharing one. Confirm with the hit-rate metric (§31): a near-zero hit rate means no sharing to exploit.
-
-**Q: Should I order my RAG documents consistently?** Yes (§34) — because attention is causal, the same documents in different orders produce different KV and thus different cache paths. Canonicalizing document order (by ID) turns recurring document sets into cacheable shared prefixes, dramatically raising the hit rate for RAG.
-
-**Q: How is this different from just enabling vLLM's prefix caching?** vLLM's APC is block-granular, hash-based, and linear-prefix (§8); RadixAttention is token-granular, tree-structured, and handles multi-session branching, fork/join, and partial matches more gracefully. For a single shared system prompt they're similar; for complex multi-call/branching workloads RadixAttention is more powerful. Both help; the difference matters most for tree-of-thought, branching conversations, and partial-prefix sharing.
-
-**Q: Does constrained decoding (XGrammar) hurt quality?** No, when implemented correctly (§11.6): it masks invalid tokens and renormalizes, so the model still samples per its (constrained) distribution — it expresses preferences among *valid* continuations rather than greedily taking the first valid token. The output is guaranteed schema-valid *and* quality-preserving within the grammar.
-
-**Q: Can I use RadixAttention and XGrammar without the frontend DSL?** Yes — RadixAttention works automatically for any requests (including plain OpenAI-API requests) that share prefixes, and XGrammar works via the guided-decoding API parameters (`guided_json`, etc.). The frontend DSL adds program-aware structural batching and explicit fork/join, but the core prefix-reuse and constrained-decoding benefits apply to ordinary API traffic too. This is why SGLang is a strong general-purpose engine, not only a DSL runtime.
-
-**Q: Does RadixAttention increase memory usage?** The tree metadata is negligible (§9.4, ~3 MB for 1M cached tokens). The *cached prefix KV* does occupy the pool — but that KV is *shared* (stored once for all sharing requests) and held only while valuable (evicted leaf-first under pressure, §30). Net, RadixAttention *reduces* memory for prefix-sharing workloads (one shared copy instead of N), increasing effective concurrency; it doesn't add meaningful overhead beyond the tiny tree structure.
-
-**Q: What happens to cached KV when a request finishes?** Its nodes' ref_count is decremented. If a node reaches ref_count 0, it isn't immediately freed — it stays in the tree as an evictable leaf, ready to be re-hit by a future request (a cache hit avoiding recomputation), and is only physically reclaimed when memory pressure triggers eviction (§30). This lingering-while-free behavior is what lets popular prefixes survive across requests and produce high hit rates.
+1. **The tree is the workload.** Its shape shows what is shared, and that knowledge serves lookup, order, eviction, and routing.
+2. **Leaves only, least recently used.** Two simple rules keep shared prefixes alive.
+3. **Slots have one owner.** Free list, request, or tree. Everything else is moving them correctly.
+4. **The default order is first come, first served.** Cache-aware order is a throughput tool with a fairness cost.
+5. **Hybrid models change the rules.** Reuse needs checkpoints, and the scarcest component decides.
+6. **HiCache extends the same tree** to host memory and storage. Compute the break-even before you deploy it.
+7. **Constrained decoding is cheap** because almost all tokens can be classified in advance. Compiling the schema and designing it well are what remain.
+8. **With many replicas, the router decides the hit rate.**
 
 ---
 
-## 38. Closing
+## 43. Source Pointers
 
-RadixAttention reframes LLM serving for the multi-call era. Where PagedAttention (File 03) made KV cache a managed, shareable resource, RadixAttention makes *sharing across requests* automatic and fine-grained via a radix tree, capturing the redundancy in the multi-turn, few-shot, RAG, and agentic workloads that increasingly dominate LLM usage. Paired with XGrammar (near-free structured output) and a program-aware frontend (structural batching, fork/join), it forms a co-designed system optimized for *structured LLM programs* rather than opaque independent requests. The mechanism's elegance — a trie over token sequences with reference-counted nodes and leaf-first LRU eviction — belies its impact: for prefix-heavy workloads it delivers order-of-magnitude prefill reductions and corresponding throughput and cost gains, and its token-granular, tree-structured model handles the complex sharing patterns of real applications that simpler caches approximate poorly. Its ideas have propagated across the field (XGrammar adopted broadly, prefix-aware routing now standard), confirming that as LLM applications grow more structured and agentic, automatic fine-grained KV reuse is not a niche optimization but a central one. File 09 turns to the runtime architecture — the multi-process design, zero-copy communication, attention backends, and CUDA-graph machinery — that executes RadixAttention and the frontend efficiently, completing the picture of how SGLang is built.
-
----
-
-## 39. Origin and Context
-
-RadixAttention and SGLang came out of UC Berkeley and **LMSYS** (the organization behind Chatbot Arena and the earlier FastChat serving framework), led by Lianmin Zheng, Liangsheng Yin, and collaborators. The motivation was directly observed in LMSYS's own workloads: serving Chatbot Arena and structured-generation research surfaced the multi-call, prefix-sharing patterns (§1) that generic engines handled inefficiently. SGLang's thesis — that *structured LLM programs deserve a structured execution engine* — reflects this origin: the team saw real programs making many related LLM calls and built an engine that exploits their structure end to end (frontend DSL → RadixAttention → structural batching → constrained decoding). 
-
-The lineage from FastChat (an early, simpler serving framework) to SGLang mirrors the field's maturation: from "serve a model behind an API" to "efficiently execute structured, multi-call LLM programs at scale." LMSYS's continued role — Chatbot Arena for evaluation, SGLang for serving — gives it a feedback loop between how models are used (the Arena's diverse, often multi-turn traffic) and how they're served (SGLang's optimizations for exactly that traffic). SGLang is Apache 2.0 licensed, has a small but very active core team, and has tended to ship cutting-edge algorithm implementations (RadixAttention, XGrammar, DP attention, aggressive CUDA-graph usage, EAGLE speculative decoding) quickly — often ahead of equivalents elsewhere (File 20 §SGLang ecosystem). Its commercial adopters include hosted-inference providers serving the structured and multi-turn workloads where its design excels.
-
-This origin matters for understanding the engine's character: SGLang is opinionated toward the multi-call, structured, agentic future of LLM applications, betting that the efficiency of fine-grained reuse and program-aware execution will matter more as applications grow more complex. That bet has largely paid off — the patterns RadixAttention targets (agents, RAG, multi-turn, structured output) are exactly the patterns growing fastest in production LLM use (File 20 §future), and the ideas have spread well beyond SGLang. Whether one deploys SGLang or vLLM, understanding RadixAttention is understanding how the field is adapting from single-shot completion to structured, stateful, multi-call LLM computation — the direction the entire inference stack is evolving toward, and the reason this file sits at the center of the database alongside PagedAttention (File 03) as one of the two foundational serving-systems ideas. Together, PagedAttention's managed KV blocks and RadixAttention's automatic tree-structured reuse define how modern engines treat the KV cache: not as a static per-request buffer, but as a shared, relocatable, fine-grained resource whose efficient management is the difference between an economical inference service and a wasteful one. That reconception of the KV cache, more than any single kernel or scheduling trick, is what the two engines contributed to the field — and RadixAttention, by making fine-grained cross-request reuse automatic and tree-structured, pushed that reconception furthest, turning the KV cache from a per-request buffer into a shared, hierarchical, reusable structure spanning every concurrent session and call in the system.
-
-
-
-
-
-
-
-
+- **Papers:** SGLang (arXiv 2312.07104), XGrammar (arXiv 2411.15100), Outlines' method (arXiv 2307.09702), T-LRU (arXiv 2510.15152), Marconi for hybrid models (arXiv 2411.19379).
+- **Tree and pools:** `srt/mem_cache/radix_cache.py`, `unified_radix_cache.py`, `unified_cache/`, `evict_policy.py`, `allocator/`, `kv/` (unified memory); start with `mem_cache/README.md`.
+- **HiCache:** `srt/managers/cache_controller.py`, `srt/mem_cache/hicache_storage.py`, `storage/`.
+- **Scheduling:** `srt/managers/schedule_policies/`.
+- **Grammars:** `srt/constrained/`. **Language:** `sglang/lang/`. **Router:** `sgl-router/`.
+- **Documentation:** docs.sglang.io, pages on radix eviction policies, session cache, hybrid checkpoints, unified memory, HiCache design, structured outputs.
+- **In this database:** File 03 for vLLM's cache, File 09 for the runtime around this one, File 13 for long context, File 15 for disaggregation.

@@ -910,7 +910,7 @@ When debugging, reduce the problem: one node, then `--enforce-eager`, then a sma
 
 ---
 
-**A worked diagnosis.** A team moves a MoE model from one 8-GPU node to two and expects twice the throughput. It gets 1.1×. They proceed as follows.
+**A worked diagnosis (illustrative numbers).** A team moves a MoE model from one 8-GPU node to two and expects twice the throughput. It gets 1.1×. They proceed as follows.
 
 1. *Is it the network path?* `NCCL_DEBUG=INFO` shows `NET/IB` with GPUDirect. The path is fine.
 2. *Which backend?* The startup log says `allgather_reducescatter`. On one node, `auto` had chosen a one-sided NVLink backend, and across two HGX nodes it falls back. Every rank now receives all tokens of 16 ranks over InfiniBand.
