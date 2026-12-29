@@ -1,185 +1,372 @@
-# Business Context, Market Landscape, and Ecosystem
+# Economics, Market, and Ecosystem of LLM Inference
 
-> **Standard reference file.** LLM inference is an economic phenomenon as much as a technical one. This file covers the inference market economics, the vLLM and SGLang ecosystems and governance, hosted-inference providers, competitive dynamics, model-serving co-design, and the future trajectory. It connects the technical content (Files 01–19) to the business context that motivates and funds it. Prerequisites: File 01 §8 (market context), File 11 §16 (cost), File 15 (frontier).
-
----
-
-## 1. Inference Market Economics
-
-The economics make the engineering urgency clear (File 01 §8):
-
-- **Inference dominates lifetime cost:** a model is trained once, served billions of times — inference is ~80–90% of total LLM compute spend (File 01 §8). So inference efficiency directly determines the cost structure of any LLM product.
-- **The price trajectory:** the cost per token of comparable-quality models has fallen ~10× in two years. OpenAI's API pricing: GPT-3.5 from ~$0.002/1K tokens (2022) → ~$0.0005/1K (2024), a ~75% reduction; comparable trends across providers. This is driven roughly equally by hardware (A100 → H100 → H200 → Blackwell, File 16) and software (PagedAttention, continuous batching, quantization, speculation — the techniques of Files 03–15).
-- **Open-source compute cost:** on H100, the *compute* cost per 1M tokens is roughly: LLaMA-3 8B ~$0.02, LLaMA-3 70B ~$0.20 (File 01 §8, File 11 §16). Commercial APIs mark this up 5–15× (covering R&D, margin, serving overhead, support).
-- **The cost levers** (File 11 §16): quantization, speculation, batching, prefix caching, right-sized parallelism, disaggregation — each cutting $/token. Mastery of these (Files 03–15) is what determines an inference business's cost structure.
-
-The economic reality: inference cost is the dominant cost of LLM products, it's falling fast (hardware + software), and the software half — the serving engines (vLLM/SGLang) and their optimizations — is what an organization controls. A 2× better serving stack is a 2× lower cost line, directly affecting margins and competitiveness. This is why inference engineering matters commercially, not just technically: it sets the cost of the product.
+> **Audience & scope:** Engineers and technical managers who have to connect technical decisions with money. This file covers the cost structure of a token, price trends, the economics of agents and caching, the choice between API and own operation, provider business models, the organizations behind vLLM and SGLang, hardware suppliers, the co-design of models and engines, and the profession of the inference engineer.
+>
+> **Checked against:** Price lists, project pages, and reports up to December 2026. Company valuations and revenues are reported figures, partly from the companies themselves or from the press, and none of them has been audited here. Nothing in this file is investment advice. Last revised 2026-12-29.
 
 ---
 
-## 2. The vLLM Ecosystem and Governance
+## 1. Where the Money Goes
 
-vLLM's ecosystem (File 01 §5):
+A model is trained once and used for months. For successful models, inference therefore causes the larger part of the lifetime cost. Shares of 80 to 90% are often quoted. Treat them as an order of magnitude, because hardly any operator publishes the real division.
 
-- **Origin:** UC Berkeley Sky Computing Lab (Kwon, Li, Zhuang, Sheng, Stoica, et al., File 01 §5), PagedAttention/SOSP 2023, open-sourced June 2023.
-- **Governance:** a graduated project under the **LF AI & Data Foundation** (2024) — neutral, open governance (not controlled by one company). A steering committee; CLA for contributions; Apache 2.0 license.
-- **Contributors:** 200+ on GitHub, from UC Berkeley (original team), NVIDIA, AMD, Intel, AWS, Google, Microsoft, Anyscale, Modal, Fireworks AI, and many others. The breadth of corporate contributors (including competitors) reflects vLLM's status as shared infrastructure.
-- **Commercial support:** Anyscale (a vLLM commercial distribution and support), and many providers building on it.
+The value chain, from the bottom up:
 
-vLLM is the de facto open-source serving standard, with neutral governance (LF AI), broad corporate contribution (the hyperscalers and providers all contribute), and the largest community. This ecosystem is a key strength (File 17 §14): the broad contribution drives rapid improvement (many models, optimizations, hardware support added by the community), and the neutral governance (no single owner) makes it safe to depend on (no vendor lock-in). The ecosystem is part of why vLLM is the default — not just the technology but the community and governance around it.
+```
+Energy, buildings      →  power is the scarcest resource in many regions
+Chips, memory, network →  NVIDIA, AMD, Google, AWS, memory manufacturers
+Clouds                 →  hyperscalers, GPU clouds
+Engines                →  vLLM, SGLang, TensorRT-LLM: free of charge
+Inference providers    →  sell tokens or dedicated capacity
+Model developers       →  open weights or their own API
+Applications           →  coding, support, search, office
+```
 
----
-
-## 3. The SGLang Ecosystem
-
-SGLang's ecosystem (File 08 §39):
-
-- **Origin:** UC Berkeley and **LMSYS** (Zheng, Yin, et al.) — the organization behind Chatbot Arena (model evaluation) and the earlier FastChat. RadixAttention, XGrammar.
-- **Maintenance:** primarily LMSYS — a smaller core team than vLLM but very active, shipping cutting-edge algorithms quickly (RadixAttention, XGrammar, DP attention, EAGLE, File 08 §39).
-- **The LMSYS connection:** Chatbot Arena (evaluation) + SGLang (serving) gives LMSYS a feedback loop between how models are used (Arena's diverse traffic) and how they're served (SGLang's optimizations, File 08 §39).
-- **License:** Apache 2.0. **Commercial users:** Baseten, Replicate, and others serving the structured/multi-turn workloads where SGLang excels.
-
-SGLang's ecosystem is smaller but cutting-edge — a focused team shipping advanced techniques fast, with the LMSYS evaluation-serving feedback loop, and adoption by providers serving structured/agentic workloads (SGLang's sweet spot, File 08 §36). It's the more specialized of the two leading engines (program-aware, structured-workload-optimized), with a smaller but highly active community pushing the frontier. The two ecosystems (vLLM's broad/neutral, SGLang's focused/cutting-edge) coexist and cross-pollinate (XGrammar adopted by vLLM, both converging on architecture, File 09 §22).
+The engine is the only layer that costs nothing, and it decides how much the layers above get out of the layers below. If an engine becomes 20% faster, the whole world needs 20% fewer GPUs for the same tokens. This explains why chip manufacturers, clouds, and providers all pay developers to work on two open-source projects.
 
 ---
 
-## 4. Hosted Inference Providers
+## 2. Anatomy of a Token's Cost
 
-A large market of providers offers LLM inference as a service, most built on the open-source engines:
+File 11 §7 and §30 derived the cost of a request. In short, for a 70B model on four H100 at $12 per hour:
 
-- **Together AI:** open-source model inference, vLLM-based (and custom). Broad open-model serving.
-- **Fireworks AI:** a custom vLLM fork, positioned as the fastest open-source inference API — heavy optimization for speed.
-- **Anyscale (Endpoints):** vLLM-based (Anyscale supports vLLM commercially), Ray-integrated.
-- **Modal:** vLLM-based serverless inference — pay-per-use, autoscaling.
-- **Replicate:** SGLang and vLLM — runs many community models.
-- **Baseten:** SGLang and vLLM — model deployment platform.
-- **Perplexity AI:** vLLM-based — serves its search/answer product.
-- **Groq:** LPU-based (File 16 §5) — fastest latency, custom hardware.
-- **Cerebras:** wafer-scale (File 16) — fast small-batch throughput.
-- **Mistral AI:** custom inference (TGI-based early).
+| Part of a chat request | Server time | Cost |
+|---|---|---|
+| 2,000 uncached prompt tokens | 50 ms | $0.17 per 1,000 requests |
+| 300 output tokens | 25 ms | $0.08 per 1,000 requests |
+| 2,000 *cached* prompt tokens | almost 0, plus memory | almost 0 |
 
-The pattern (File 01 §8): most providers build on the open-source engines (vLLM/SGLang), often forked and customized (Fireworks' fork, Anyscale's vLLM support), wrapping them in their gateways, billing, and routing (File 07 §15). The exceptions are the specialized-hardware providers (Groq, Cerebras) with their own stacks. This market — dozens of providers, mostly on vLLM/SGLang — is built directly on the technology this database covers. The providers compete on price (driven by their serving efficiency — mastery of the engines, Files 03–15), latency (Groq's specialty), model selection, and features. The open-source engines are the shared foundation; the providers differentiate on the layers above (optimization, gateway, hardware, model selection) and on operational excellence (File 19). The hosted-inference market is the commercial realization of open-source serving — the engines (vLLM/SGLang) productized into APIs by the providers.
+Four principles follow, and price lists reflect them:
 
----
+1. **Output is more expensive than input,** by a factor of 3 to 5, because output tokens cannot be computed side by side.
+2. **Cached input is almost free.** Providers charge a tenth to a fiftieth.
+3. **Long contexts make output more expensive,** since each step reads more KV. Some providers raise prices above a threshold.
+4. **Speed costs.** Small batches give fast tokens and poor utilization. Fast tiers therefore cost two to six times as much.
 
-## 5. Competitive Dynamics
-
-The competitive landscape (File 17 §14):
-
-- **Open-source (vLLM/SGLang) vs closed (TensorRT-LLM):** TRT-LLM has peak NVIDIA performance for supported models, but loses on ecosystem, developer productivity, hardware flexibility (NVIDIA-only). Open-source wins on AMD/Intel support, rapid new-model support, extensibility, community (File 17 §14). The gap narrows as open-source kernels (FlashInfer, Marlin) mature.
-- **Convergence:** vLLM/SGLang adopt TRT-LLM ideas (FP8, speculation); TRT-LLM adopts continuous batching (from the vLLM ecosystem). The best ideas cross-pollinate (File 17 §11).
-- **Provider competition:** the hosted providers (§4) compete on price (serving efficiency), latency, models, features — a race driven by inference cost (the cheaper you serve, the more competitive). The open-source engines being shared means the providers compete on the layers above (optimization, ops, hardware) rather than the core engine.
-- **Hardware competition** (File 16): NVIDIA's dominance challenged by AMD (MI300X capacity), AWS (Inferentia cost), Groq (latency), Cerebras (small-batch) — each on a specific advantage, but NVIDIA's ecosystem (CUDA + the engines) is a strong moat.
-
-The dynamics (File 17 §14): open-source serving has won the breadth/flexibility/ecosystem dimensions; the providers compete on efficiency and ops atop the shared engines; hardware diversifies but NVIDIA's ecosystem persists. The driving force is inference cost — falling fast (hardware + software), and the cheapest, most reliable server wins. This makes serving efficiency (the engines and their mastery, Files 03–15) and operational excellence (File 19) the competitive battlegrounds.
+**Utilization decides everything else.** Hardware costs money at night as well. At 40% average utilization, a token costs 2.5 times as much as at full load.
 
 ---
 
-## 6. Open-Source Inference as a Moat
+## 3. Prices
 
-A key strategic point (File 01 §8): for companies building products on open-weight models (LLaMA, Mistral, Qwen, DeepSeek), the **inference engine is the cost structure**.
+### 3.1 List prices
 
-- Mastery of vLLM/SGLang internals (this database) is what makes open-model serving cost-competitive. A company that serves at $0.20/1M tokens (well-tuned) vs $0.50 (poorly-tuned) has a 2.5× cost advantage (File 11 §38's 4.8× campaign shows the range).
-- This is a *moat* for companies building on open weights: the efficiency of their serving stack (their inference engineering) directly determines their margins and competitiveness. A 2× better serving stack is a structural cost advantage.
-- The open-source engines being available to all means the moat is in the *mastery and customization* (the forks, the tuning, the operational excellence), not the base engine. Fireworks' fork, the providers' optimizations, the tuning to specific workloads — these are where the competitive edge lies.
-- Conversely, companies using closed APIs (OpenAI, Anthropic) don't control this cost (they pay the API's markup) but avoid the engineering burden — a build-vs-buy trade (run your own efficient serving vs pay the API markup).
+As an example of a low-priced large model, DeepSeek's official prices of December 2026, per million tokens:
 
-The moat dynamic (File 01 §8): open-source serving is a competitive moat for open-weight-model companies — the inference engineering (mastery of the engines, tuning, ops) determines the cost structure, and a better serving stack is a structural advantage. This is the commercial significance of the technical content: it's not just engineering elegance but the cost structure of the LLM-product business, and mastery of it (this database) is commercially valuable — the difference between a competitive cost structure and a 2–5× disadvantage (File 11 §38).
+| Model | Input, cached | Input, uncached | Output |
+|---|---|---|---|
+| V4.1-Flash, off-peak | $0.003 | $0.15 | $0.60 |
+| V4.1-Flash, peak | $0.006 | $0.30 | $1.20 |
+| V4-Pro, off-peak | $0.022 | $0.66 | $1.98 |
+| V4-Pro, peak | $0.044 | $1.32 | $3.96 |
 
----
+Three things are remarkable. Cached tokens cost a fiftieth or a thirtieth. The price depends on the *time of day*, as with electricity. And the largest closed models of other providers cost 10 to 50 times as much per token, so prices reflect quality and market position as much as costs.
 
-## 7. Model-Serving Co-Design
+### 3.2 What is really paid
 
-The trend of models designed for serveability (File 02 §22, File 15 §12.6, §25):
+List prices say little about bills, because users choose cheaper models and hit caches more often. A study by the gateway provider Requesty (December 2026) measured the traffic of its own customers. The average paid price per million tokens fell from $1.89 in December 2025 to $0.35 in November 2026, by 81%. The authors attribute about 55% of this to caching, 25% to the shift to open-weight models, and 23% to newer and cheaper models. *Cheaper hardware was not among the causes:* the rent for an H100 was constant for a long time and then rose by about a quarter.
 
-- Inference engineers increasingly influence architecture: GQA adoption (KV reduction) was driven by inference engineers showing the cache benefit; MLA was designed by DeepSeek with inference cost as the primary constraint (File 15 §10); speculative decoding requires model designers to provide draft heads (MTP, File 02 §22).
-- **Inference-aware architecture:** LoRA separability (fine-tune efficiency), quantization-friendliness (low-bit serving), attention-head divisibility by TP degree (parallelism), KV-efficient attention (GQA/MLA), built-in speculation (MTP) — architecture choices made for serving.
-- The feedback loop: serving constraints shape architecture (GQA, MLA, MTP), architecture shapes serving systems (engines add MLA support, etc.), and the cycle continues (File 15 §25).
+One gateway's customers are not the whole market. But the result agrees with what the previous files say: **software, model architecture, and prompt discipline have driven costs down, and not chips.**
 
-Co-design (model architecture and serving engine evolving together) is a structural trend (File 15 §25): the frontier models (DeepSeek's MLA+MTP+FP8) are designed *for* efficient serving, and inference engineers increasingly influence architecture. This blurs the line between model design and inference engineering — the most servable models are designed with inference in mind, and inference engineers contribute to architecture decisions. Commercially, this means inference efficiency is increasingly designed-in (not just optimized after), and the model labs (DeepSeek, Meta, etc.) compete partly on serveability (a model that serves cheaply is more attractive to deploy). The co-design trend makes inference engineering a first-class concern in model development, not an afterthought.
+### 3.3 Why GPU prices rose
 
----
+Demand for inference grew faster than supply. Agents consume many more tokens per task, memory for HBM is scarce, and power connections take years. In December 2026, an H100, a chip from 2022, rents for about $3 per hour, more than in the year before. Whoever had calculated with steadily falling hardware prices had to correct the plan. Efficient software gains value in such a market.
 
-## 8. The Future Trajectory
+### 3.4 Will it go on?
 
-Where the field is heading (File 15 §12):
-
-- **Disaggregated inference at hyperscale** (File 15 §§1–4): every major provider moving to prefill-decode disaggregation for cost efficiency, with KV-cache-centric architectures and heterogeneous hardware.
-- **Hardware specialization** (File 16, File 15 §22): Groq, Cerebras, and others targeting inference specifically; NVIDIA's Blackwell (FP4) and beyond; AMD's continued push. The hardware diversifies as inference cost incentivizes specialized silicon.
-- **Model compression for edge** (File 15 §23, File 16 §7): capable sub-1B models for on-device inference, complementing cloud serving.
-- **Long context as commodity** (File 13 §16, File 15 §26): 128K standard, 1M+ the frontier — enabled by GQA/MLA, FP8 KV, sequence parallelism.
-- **Agent-oriented inference** (File 15 §§12.5, 20): agents (multi-step tool use, planning) requiring structured output + long context + low latency simultaneously — the workload the field is moving toward, exercising every technique (File 15 §20).
-- **Inference-aware co-design** (§7, File 15 §25): models designed for serveability, the model-serving feedback loop tightening.
-
-The trajectory: inference becomes more efficient (disaggregation, specialized hardware, compression), serves longer context (1M+) and more complex workloads (agents), and is increasingly co-designed with the models. The commercial driver remains cost — inference cost falling continuously (hardware + software), and the techniques (Files 03–15) advancing to serve the new workloads (agents, reasoning, long context) economically. For the inference engineer, the future is more of the same physics (memory bandwidth, the KV cache, the roofline) applied to larger models (trillion-param MoE), longer context (1M+), and more complex workloads (agents) — the principles enduring (File 15 §39), the specifics advancing. The field will keep moving fast (File 15 §39), and staying current (tracking the engines, the hardware, the model labs) while grounded in the principles (this database) is how an inference engineer follows and contributes to it.
+The largest effects were *one-time* steps. A hit rate that has risen from 30 to 85% cannot rise by as much again. The same study expects slower decline. Plan with moderate price reductions, and do not bet a business model on another factor of five.
 
 ---
 
-## 9. The Build-vs-Buy Decision
+## 4. The Economics of Agents
 
-A key business decision: run your own inference (vLLM/SGLang) or use a hosted API (OpenAI, or the providers §4)?
+An agent works on a task in 50 steps. The context begins at 10,000 tokens and grows by 2,000 per step. Each step generates 600 tokens.
 
-- **Build (self-host vLLM/SGLang):** control the cost structure (no API markup — pay only compute), control the model (open weights, fine-tunes), control the data (no third-party), and customize the serving (tuning, ops). The burden: the engineering (mastery of the engines, ops — Files 03–19) and the infrastructure (GPUs, Kubernetes, monitoring). Worth it at scale (the cost savings vs API markup justify the engineering) or when control (data, model, customization) is required.
-- **Buy (hosted API):** no engineering/infrastructure burden — pay the API, get the inference. The cost: the markup (5–15× over compute, §1), less control (the provider's models, data handling, customization limits). Worth it at small scale (the engineering isn't justified) or when speed-to-market matters more than cost control.
-- **Hybrid:** use hosted APIs for some workloads (small scale, frontier closed models) and self-host for others (high volume, open models, fine-tunes) — common in practice.
+```
+input tokens processed:   Σ (10,000 + 2,000 · k), k = 0…49   = 2.95 million
+of which new:             10,000 + 49 · 2,000                 = 108,000
+output:                   50 · 600                            = 30,000
+hit rate, if perfect:     96%
+```
 
-The decision (build vs buy): at scale with open models, **build** (self-host) for the cost control and customization — the API markup (5–15×) makes self-hosting cheaper at volume, and mastery of the engines (this database) is what makes self-hosting cost-competitive. At small scale or for closed frontier models, **buy** (API) for the simplicity. The crossover depends on the volume (where the engineering/infrastructure cost is amortized by the API-markup savings) and the control needs (data, model, customization). For a company at scale on open weights, building (self-hosting with mastered vLLM/SGLang) is the cost-competitive choice — which is why this database's content (how to serve efficiently) is commercially valuable: it's what makes the build option economical, the foundation of the open-weight-model business (§6).
+At the peak price of V4.1-Flash:
 
----
+| | With cache | Without cache |
+|---|---|---|
+| New input | $0.032 | $0.885 for all input |
+| Cached input | $0.017 | – |
+| Output | $0.036 | $0.036 |
+| **Task** | **$0.085** | **$0.92** |
 
-## 10. Synthesis
+A factor of 11, for the *same* work of the *same* model. An application that writes the time of day into the system prompt pays eleven times as much.
 
-LLM inference is an economic phenomenon: inference dominates lifetime LLM cost (80–90%, §1), the cost is falling fast (~10× in two years, hardware + software, §1), and the software half — the serving engines (vLLM/SGLang) and their optimizations (Files 03–15) — is what organizations control. The ecosystems (vLLM's broad/neutral LF AI governance, §2; SGLang's focused/cutting-edge LMSYS, §3) provide the shared open-source foundation; the hosted providers (§4) productize it into APIs; the competitive dynamics (§5) play out on serving efficiency and ops atop the shared engines; and open-source serving is a moat (§6) for open-weight-model companies (the serving efficiency is the cost structure). Model-serving co-design (§7) makes inference a first-class concern in model development. The future (§8) — disaggregation, specialized hardware, long context, agents, co-design — advances the techniques to serve new workloads economically. The build-vs-buy decision (§9) hinges on scale and control, with self-hosting (mastered engines) cost-competitive at scale on open weights. The commercial significance of the technical content (Files 01–19) is this: inference engineering determines the cost structure of LLM products, and mastery of it (the engines, the tuning, the ops) is a competitive advantage — the difference between a sustainable cost structure and a 2–5× disadvantage (File 11 §38, §6). The technical and the business are inseparable: the roofline physics (File 01) and the serving mechanisms (Files 03–15) determine the cost (File 11 §16), the cost determines the competitiveness (§6), and the competitiveness drives the field's relentless advance (§§5, 8). This database has covered the technical (Files 01–19); this file places it in the business context that motivates and funds it — the economics that make inference engineering not just intellectually rich but commercially essential.
-
----
-
-## 11. Closing the Database
-
-This file completes the database's arc: from the **roofline physics** (File 01) that bounds inference, through the **architecture** (File 02), the **vLLM internals** (Files 03–07: PagedAttention, the scheduler, distributed inference, model execution, serving), the **SGLang internals** (Files 08–09: RadixAttention, the runtime architecture), the **kernels** (File 10), the **performance methodology** (File 11), the specialized techniques (**speculative decoding** File 12, **long context** File 13, **multimodal** File 14, the **research frontier** File 15), the **hardware** (File 16), the **framework comparison** (File 17), **fine-tuned serving** (File 18), **production operations** (File 19), and finally this **business context** (File 20). The throughlines — the **KV cache** as the central resource (File 01 §4), the **prefill/decode duality** (File 01 §3), the **roofline** (File 01 §2), **communication-computation overlap** (File 05 §34), and the **composition** of techniques (File 15 §21) — recur throughout, unifying the technical content. The recurring discipline — reason from the roofline and the KV cache, measure, compose the techniques that address the workload's bottlenecks, validate, operate reliably and cost-efficiently — is the practical capability the database builds. And the commercial significance — inference engineering as the cost structure of LLM products (§6) — is why it matters beyond the technical. An inference engineer who has internalized this database can serve any model, on any hardware, for any workload, with any engine, at the frontier of what's possible — economically, within SLOs, reliably, at scale — which is the destination, and the value, of mastering LLM inference engineering. The field moves fast, but the principles endure (File 15 §39), and the engineer grounded in them — current on the frontier, disciplined in method, fluent in the mechanisms — is equipped to follow and contribute to the field's continued, relentless advance, serving the LLMs that increasingly power the products and services of the AI era.
-
----
-
-## 12. A Worked Economics Example
-
-Quantify the build-vs-buy economics (§9) for a company serving 1 billion tokens/day on an open 70B model.
-
-- **Buy (hosted API):** at ~$0.50/1M tokens (a competitive open-model API rate) → `1000M/day × $0.50/1M = $500/day = ~$182K/year`. No infrastructure/engineering burden.
-- **Build (self-host):** the compute cost (File 11 §16) for a well-tuned 70B serving (FP8, etc.) is ~$0.20/1M → `1000M × $0.20/1M = $200/day = ~$73K/year` in compute. Plus the engineering (inference team) and infrastructure (GPUs, ops) — say ~$300K/year fully loaded for a small team + reserved GPUs. So building costs ~$73K compute + ~$300K overhead ≈ $373K/year *at this volume* — more than buying ($182K)!
-- **At 10× volume (10B tokens/day):** buy = ~$1.82M/year; build compute = ~$730K/year + ~$300K overhead ≈ $1.03M/year — now building is cheaper (the overhead is amortized over the larger volume, and the compute savings vs the API markup dominate).
-
-The crossover (§9): at low volume, the engineering/infrastructure overhead makes buying cheaper; at high volume, the compute savings (no API markup, well-tuned serving) make building cheaper, amortizing the overhead. The crossover here is somewhere between 1B and 10B tokens/day. This is why large-scale LLM-product companies self-host (the savings at volume justify the engineering) while small-scale ones use APIs (the overhead isn't justified). And the build option's economics depend on the serving efficiency: at $0.20/1M (well-tuned) vs $0.40 (poorly-tuned), the build savings differ — so mastery of the engines (this database) directly affects the build-vs-buy crossover and the build option's competitiveness (§6). The worked numbers make the moat concrete: efficient serving (low $/token) makes self-hosting cost-competitive at lower volumes and more competitive at high volumes — a structural advantage from inference engineering.
+**Consequences for product development.** The cost of a task grows with the *square* of the number of steps, even with caching, only with a smaller factor. Compressing the context, dividing tasks among sub-agents, and avoiding unnecessary steps are therefore worth more than a cheaper model. Measure the *cost per completed task*. A model with twice the token price that needs a third of the steps is cheaper.
 
 ---
 
-## 13. The Inference API Market
+## 5. API or Own Operation?
 
-The commercial LLM API market (§1, §4) has layers:
+### 5.1 The calculation
 
-- **Frontier closed models (OpenAI, Anthropic, Google):** proprietary models and serving, premium pricing, the highest capability. Not self-hostable (closed weights).
-- **Open-weight model APIs (Together, Fireworks, Anyscale, etc.):** serve open models (LLaMA, Mistral, Qwen, DeepSeek) via APIs, competing on price (serving efficiency), latency, and model selection — built on vLLM/SGLang (§4). The competitive open-model API tier.
-- **Specialized-hardware APIs (Groq, Cerebras):** latency or small-batch throughput specialists on custom hardware (File 16).
-- **Self-hosting:** companies running their own (§9) — not a market tier but the build alternative.
+Own operation of the 70B example (one replica, $8,760 per month) against an API at the off-peak and peak prices of §3.1, for chat requests with 2,000 input tokens, half of them cached, and 300 output tokens:
 
-The market dynamics: the frontier closed models command premium prices for top capability; the open-model APIs compete fiercely on price (driven by serving efficiency — the cheaper you serve, the more competitive, §5); the specialized providers serve latency/throughput niches. The open-model API tier is where serving efficiency (vLLM/SGLang mastery) is most directly competitive — these providers live and die on $/token, and their serving stack (forked/tuned vLLM/SGLang) is their cost structure. The market is large and growing (inference demand rising as LLM adoption grows), and falling prices (hardware + software, §1) expand it (cheaper inference → more applications viable). For the inference engineer, this market is the commercial context: the open-model API providers and the self-hosting companies are where inference-engineering skill is most valuable (it's their cost structure), and the market's growth and price competition make that skill increasingly in demand.
+| Average utilization | Requests per month | Own cost per 1,000 requests | API |
+|---|---|---|---|
+| 10% | 2.5 million | $3.55 | $0.33–0.67 |
+| 20% | 4.9 million | $1.77 | $0.33–0.67 |
+| 40% | 9.9 million | $0.89 | $0.33–0.67 |
+| 60% | 14.8 million | $0.59 | $0.33–0.67 |
+| 100% (theoretical) | 24.7 million | $0.36 | $0.33–0.67 |
+
+This is sobering. **Against a well-run API for a comparable open model, own operation rarely wins on price alone.** The provider has mixed traffic from many time zones, newer hardware, and a team of specialists. And the table leaves out your own staff: two engineers cost more than several replicas.
+
+### 5.2 When own operation makes sense nevertheless
+
+- **Data** may not leave the company, or a country.
+- **Own models:** fine-tuned or modified, for which there is no cheap shared service.
+- **High, steady volume:** from dozens of GPUs with good utilization, the provider's margin becomes a large sum.
+- **Latency** requirements that no shared service guarantees.
+- **Special workloads:** batch processing at night on existing GPUs, extremely long prefixes, unusual parameters.
+- **Independence:** models are not withdrawn, prices do not change.
+- **Comparison with expensive closed models.** If a fine-tuned 14B model replaces a frontier model for one task, own operation can cost a twentieth.
+
+### 5.3 Intermediate forms
+
+*Dedicated instances* at an inference provider: you pay for GPUs per hour and get operation included. *Own models on shared GPUs* through LoRA (File 18). *Hybrid:* own base load, API for peaks and for the largest model. For many companies, the hybrid form with a gateway in front is the best starting point, because it leaves every way open.
+
+### 5.4 Common mistakes in the calculation
+
+Comparing the price list with *full* utilization. Forgetting reserve, test environments, and nights. Forgetting that engineers cost money. Comparing with the API's list price without its cache discount. And comparing different models. Decide first which quality you need, then where it is cheapest.
 
 ---
 
-## 14. The Inference Engineer's Role
+## 6. How Inference Providers Earn Money
 
-Synthesizing the database's relevance to the inference engineer's role:
+**Products**
 
-- **Technical mastery** (Files 01–19): understanding the mechanisms (PagedAttention, RadixAttention, the scheduler, distributed inference, kernels, quantization, speculation, long context, multimodal, LoRA), the tuning methodology (File 11), and the operations (File 19) — the technical core.
-- **The commercial significance** (this file): inference engineering determines the cost structure of LLM products (§6), so the technical skill is commercially valuable — a competitive advantage (the moat, §6).
-- **The durable principles** (File 15 §39): the roofline, the KV cache, the prefill/decode duality, overlap, composition — stable across the field's fast churn, enabling the engineer to follow and contribute to the advancing field.
-- **The breadth:** from kernel (File 10) to cluster (File 05) to operations (File 19) to business (this file) — the inference engineer spans the stack, reasoning from the physics (File 01) to the cost ($/token, File 11) to the business (this file).
+| Product | What is sold | Risk of utilization |
+|---|---|---|
+| Serverless | Tokens on shared replicas | Provider |
+| Dedicated | GPUs per hour with engine and operation | Customer |
+| Batch | Tokens within 24 hours at half price | Nobody: fills gaps |
+| Fast tier | Tokens at high speed | Provider, at high price |
+| Training and fine-tuning | GPU hours, services | Shared |
 
-The inference engineer's role is to make LLM serving fast, reliable, and economical — mastering the mechanisms (Files 03–18), tuning to the workload (File 11), operating reliably (File 19), and understanding the commercial significance (this file). It's a role at the intersection of systems engineering (the mechanisms), performance engineering (the tuning), SRE (the operations), and business (the cost structure) — a broad, deep, and commercially valuable discipline. This database has aimed to build that mastery: the technical mechanisms grounded in the roofline physics, the tuning methodology, the operations, and the business context — the full discipline of LLM inference engineering, from the kernel to the cost structure, for the engineer who serves the models that power the AI era.
+**The margin of serverless,** calculated with our replica: suppose the provider charges $0.20 per million input tokens, a tenth for cached ones, and $0.60 for output.
+
+| Hit rate | Utilization | Revenue per hour | Cost | Margin |
+|---|---|---|---|---|
+| 0% | 100% | $19.60 | $12 | 39% |
+| 0% | 60% | $11.80 | $12 | −2% |
+| 50% | 100% | $20.30 | $12 | 41% |
+| 50% | 40% | $8.10 | $12 | −48% |
+
+*Utilization decides between profit and loss.* This is why providers attract many customers with different daily rhythms, sell batch work at a discount, and offer few popular models rather than all. The table also shows that the provider passes the advantage of caching on to the customer and earns about as much as before.
+
+**Differentiation.** If everybody uses the same engines, what distinguishes providers? Kernels and drafts of their own for the most popular models, better routing, contracts for hardware, reliability, support, compliance certificates, and customers' fine-tuned models, which are hard to move.
 
 ---
 
-## 15. Final Word
+## 7. The Provider Market
 
-The business and ecosystem context completes the database: LLM inference is an economic phenomenon (inference dominates cost, §1), built on the open-source engines (vLLM/SGLang, §§2–3), productized by the hosted providers (§4), competed on serving efficiency and ops (§5), and a moat for open-weight-model companies (§6). Model-serving co-design (§7) makes inference first-class in model development; the future (§8) advances the techniques for new workloads; the build-vs-buy decision (§§9, 12) hinges on scale and efficiency. The commercial significance — inference engineering as the cost structure of LLM products — is why the technical content (Files 01–19) matters beyond the engineering: it's the foundation of the LLM-product business, and mastery of it is a competitive advantage. The database's arc, from the roofline physics (File 01) through the mechanisms (Files 03–15), the hardware (File 16), the frameworks (File 17), fine-tuned serving (File 18), operations (File 19), and this business context (File 20), constitutes the full discipline of LLM inference engineering — technical and commercial, from the kernel to the cost structure. The inference engineer who has internalized it can serve any model, on any hardware, for any workload, at the frontier, economically and reliably — which is the destination, the value, and the purpose of mastering LLM inference engineering in an era where serving these models efficiently is among the most consequential engineering disciplines in computing.
+Figures as reported in 2026. They come from companies or the press and are often annualized monthly revenues.
 
-As LLMs become infrastructure — embedded in search, productivity tools, coding assistants, customer service, and agents — the cost and reliability of serving them at scale becomes a defining constraint on what's economically viable to build. Every product decision (which model, what context length, how interactive, at what price) ultimately routes through the inference cost and latency that this database's techniques determine. The inference engineer thus sits at a leverage point: the efficiency they extract from the serving stack expands the space of viable LLM products (cheaper serving → more applications economical → more value created), and the reliability they build determines whether those products work in production. This is why inference engineering, though often invisible to end users, is foundational to the AI era's products — and why the discipline, spanning the roofline physics to the cost structure, is worth the deep mastery this database has aimed to impart. The models capture the attention; the serving makes them usable, affordable, and reliable at scale — and that serving, the subject of this database, is where a great deal of the AI era's practical value is won or lost.
+| Company | Reported in 2026 | Position |
+|---|---|---|
+| Fireworks AI | $1.5 billion raised in July at a valuation of $17.5 billion; annualized revenue above $1 billion; more than 40 trillion tokens per day | Own engine, fine-tuning |
+| Baseten | $1.5 billion in June, up to $13 billion | Dedicated deployments for companies |
+| Together AI | A round of $800 million at $8.3 billion in July | Open models, GPU cloud, research |
+| Modal | Several rounds, most recently in the autumn | Serverless Python platform |
+| Cerebras | IPO in May, raising about $5.5 billion; large contract with OpenAI | Wafer-scale chips, speed |
+| Groq | License agreement with NVIDIA at the end of 2025 | Technology now in NVIDIA's LPX |
 
+In addition, there are the hyperscalers with their platforms (Bedrock, Vertex AI, Foundry), model developers with their own APIs, GPU clouds, and gateways such as OpenRouter that mediate between customers and dozens of providers.
+
+**Two forces shape the market.** Growth is enormous: tokens multiply every year, driven by agents. And prices fall nearly as fast. Whoever does not become more efficient all the time loses the margin. *Inference engineering is not a support function for these companies. It is the product.*
+
+---
+
+## 8. The vLLM Ecosystem
+
+**From laboratory to foundation.** UC Berkeley, 2023. In 2024, a project of the LF AI & Data Foundation, and since May 2025, one of the first projects hosted by the *PyTorch Foundation* under the Linux Foundation. The license is Apache 2.0.
+
+**Governance.** Committers and maintainers come from many companies and universities. Technical decisions are made in public through RFCs and pull requests. No single company owns the name.
+
+**Inferact.** The founders and core maintainers started the company in January 2026 with a seed round of $150 million at a valuation of $800 million, led by Andreessen Horowitz and Lightspeed. Its stated aim is to develop vLLM further and to build a commercial offer upon it.
+
+**Contributors with their own interests.** NVIDIA, AMD, Intel, Google, AWS, Huawei, and others want their chips to be supported well. Red Hat sells supported distributions and drives llm-d. Model developers want their models to run on the day of release. This mixture is the project's insurance: no contributor is indispensable.
+
+**Surroundings:** LLM Compressor for quantization, vLLM-Omni for other modalities, Production Stack and Semantic Router for operation, Speculators for draft models, and plugins for hardware.
+
+---
+
+## 9. The SGLang Ecosystem
+
+**From language to engine.** Begun at UC Berkeley and Stanford around the turn of the year 2023/24. The project is hosted by *LMSYS*, the non-profit organization in whose surroundings Chatbot Arena was also created. (The Arena has since become an independent company.) The license is Apache 2.0.
+
+**RadixArk.** Core developers, among them Ying Sheng, founded the company. In May 2026, it announced a seed round of $100 million at a valuation of $400 million, led by Accel. Besides SGLang, it develops *Miles*, a framework for reinforcement learning.
+
+**Users.** Large deployments at xAI, at cloud providers, and at Chinese technology companies, and a strong position as the generation engine in RL frameworks.
+
+**Surroundings:** sgl-router, SpecForge for draft models, SGLang Diffusion, SGL-JAX and SGLang-TorchTPU for TPUs, HiCache backends such as Mooncake.
+
+---
+
+## 10. Commercialization and Open Source
+
+Two companies with venture capital now stand behind the two leading open-source engines. What does this mean for users?
+
+**In favour:** full-time developers, security processes, support contracts, long-term releases. **Against it:** pressure to keep the best functions for the commercial product.
+
+History shows several outcomes: Linux and PostgreSQL remained open with many companies around them. Elasticsearch, Redis, and Terraform changed their licenses and were forked. Protective factors are a neutral foundation, a distributed copyright, and strong contributors who would continue a fork. vLLM has all three, and SGLang has a wide circle of contributors and a non-profit host.
+
+**What you can do:** contribute improvements upstream instead of maintaining forks, keep the engine replaceable (File 17 §14), and pay attention to which functions are missing in the open version.
+
+---
+
+## 11. Suppliers of Hardware
+
+**NVIDIA** sells systems instead of chips: racks, networks, software such as Dynamo and TensorRT-LLM. Its advantage in inference rests on early support in all engines and on the breadth of its kernels. The agreement with Groq covers the segment of highest speed.
+
+**AMD** competes with memory capacity, open software, and racks of its own (Helios). Large customers use it also to negotiate with NVIDIA.
+
+**Clouds** develop their own chips (TPU, Trainium, Maia) in order to save the margin of the suppliers. They sell them increasingly to large model developers.
+
+**China** builds its own chain with Huawei Ascend and others, forced by export restrictions. Its models are optimized for less powerful chips, one reason for the efficiency of architectures such as MLA and sparse attention.
+
+**Memory manufacturers** have become a bottleneck, since HBM determines both the performance and the availability of accelerators.
+
+*For engineers:* write code and choose engines so that a second supplier remains possible. The option has a value even if it is never exercised.
+
+---
+
+## 12. Co-Design
+
+Models, engines, and chips are increasingly designed together:
+
+| Constraint in serving | Reaction in the model |
+|---|---|
+| KV memory | GQA, MLA, shared caches |
+| Memory bandwidth | Sparse attention, linear layers |
+| Compute and memory per token | Mixture of experts |
+| Time per token | MTP layers and block drafters |
+| Weight size | Training in FP8 and FP4 |
+| Expensive GPU memory | Engram: knowledge in host memory |
+
+And in the other direction: the NVL72 rack fits models with wide expert parallelism, and FP4 with block scaling was introduced because models tolerate it.
+
+*DeepSeek* is the clearest example. MLA, MTP, sparse attention, and wide EP were chosen with serving costs in mind, and the price list shows the result. For model developers without inference engineers on the team, this has become a competitive disadvantage.
+
+---
+
+## 13. Is Efficiency a Lasting Advantage?
+
+**Against:** engines are free, ideas are published, and a lead of 30% is often gone after six months.
+
+**In favour:** operating large fleets, optimal ratios, routing, and hardware contracts cannot be downloaded. Whoever adopts improvements a quarter earlier than others permanently has lower costs. Traffic itself is an advantage, because it raises utilization and hit rates.
+
+For an *application company*, the conclusion is different. Its advantage lies in product and data. It should use engines well and not develop its own. The exception is a company for which tokens are the largest cost item, with thousands of GPUs.
+
+---
+
+## 14. Energy
+
+An H100 server draws about 10 kW with cooling, and a rack of the newest generation far above 100 kW. File 11 §30.1 calculated 1.4 joules per output token for a 70B model on H100. A response of 300 tokens thus requires about 0.12 Wh, and with the prompt perhaps 0.35 Wh, as much as an LED lamp uses in two or three minutes. An agent's task with 50 long steps can require a hundred times as much.
+
+The per-token figure falls with every hardware generation and every better engine. The number of tokens rises faster. For operators, the consequence is concrete: *the grid connection is the limit of growth,* and tokens per watt become the most important metric. Customers and regulators also ask for figures on energy use more and more often. Measure them.
+
+---
+
+## 15. Law and Procurement in Brief
+
+This section is no legal advice. It lists questions to be clarified early:
+
+- **License of the model.** "Open weights" is not always open source. Some licenses exclude uses, demand attribution, or limit the number of users. Apache 2.0 and MIT are unproblematic.
+- **Location and access.** Where are prompts processed and stored? Who can read logs?
+- **Retention.** Prompt caches count as storage, too. How long do they live?
+- **Obligations under AI laws,** for example in the EU: documentation, transparency, risk classes.
+- **Export rules** for hardware and, in some cases, for services.
+- **Exit.** Can you take fine-tuned weights with you?
+
+---
+
+## 16. The Inference Engineer
+
+### 16.1 What the work consists of
+
+The profession lies between systems programming, machine learning, and operations. Tasks: bringing new models into production, finding bottlenecks, quantizing and evaluating, planning capacity, writing or adapting kernels, building routers and caches, advising application teams on prompts.
+
+### 16.2 Skills
+
+| Level | Can |
+|---|---|
+| Beginner | Start an engine, load-test it, explain TTFT and TPOT, read the dashboards |
+| Advanced | Estimate capacity by calculation, choose layout and quantization, operate a fleet, find errors |
+| Expert | Change scheduler and kernels, support new architectures, design disaggregated systems, influence model design |
+
+The most useful habit is the *calculation before the experiment*: how fast could it be, what limits it, what would I expect? Whoever does this finds errors in minutes that others do not notice for months.
+
+### 16.3 A learning path
+
+1. Read Files 01 and 02, and recalculate the examples.
+2. Write a tiny engine: a loop with KV cache, then batching, then paging. A few hundred lines of Python are enough.
+3. Operate vLLM or SGLang with a small model, and reproduce the load curve of File 11.
+4. Read the scheduler of one engine from beginning to end (File 04 or File 09).
+5. Fix a small error in an open-source engine. Reviews by maintainers are the best teaching.
+6. Specialize: kernels, distributed systems, or operations.
+
+---
+
+## 17. Outlook
+
+What seems likely for the next one to two years, with reasons and with caution:
+
+- **Tokens per task keep growing,** because agents take over longer tasks. Session management becomes more important than single requests.
+- **Context lengths cease to be a selling point.** With compressed and linear attention, long contexts become normal, and *retrieving the right thing* remains hard.
+- **Racks become the standard unit** for the largest models, while small models become good enough for many tasks on a single GPU or device.
+- **Two speeds of the market:** cheap mass tokens and expensive fast tokens, on different hardware.
+- **Memory remains scarce,** so everything that saves KV remains valuable.
+- **Interfaces between agents and engines** emerge: sessions, priorities, announcements of pauses.
+
+What could turn out differently: a new architecture that removes attention and thus half of this database's subject; a slump in demand that makes GPUs cheap and efficiency less urgent; political restrictions on hardware or models.
+
+*A test of such forecasts:* the first version of this file expected disaggregation, specialized hardware, long contexts, and agents. All four arrived. It said nothing about rising GPU prices, and it had the governance of vLLM wrong. Read this version with the same care.
+
+---
+
+## 18. Frequently Asked Questions
+
+**What does one million tokens cost in production?** For a 70B model on H100 at good but realistic use, $1.60 to $4 per million output tokens, including the associated input (File 11 §30). Large, well-run MoE deployments are far below.
+
+**Is it worth switching providers constantly for the lowest price?** A gateway makes it easy. But each switch loses the cache, and quality differs between providers with the same model name, for example because of quantization. Test before switching.
+
+**Why does the same open model cost three times as much at one provider as at another?** Different utilization, hardware, precision, context limits, speed, and service promises. A low price sometimes means FP4 weights, a shortened context, or long waiting times at peak hours. Look at the measured speed and at an evaluation score before you compare prices.
+
+**How do I estimate the cost of a new product?** Take ten realistic tasks, count uncached input, cached input, and output tokens per task, multiply by the price list, and then by the expected number of tasks. Double the result for retries, tests, and growth of the prompts. The estimate is ready in an hour, and it is usually right within a factor of two.
+
+**Will APIs still be so cheap in five years?** Nobody knows. Some prices today are financed by investors. Avoid dependence on a single provider.
+
+**Should a start-up have an inference engineer?** As long as it uses APIs, no. From about 20 own GPUs, yes.
+
+**vLLM or SGLang: on which one should I bet my career?** On the fundamentals. Whoever understands batching, KV, and roofline needs two weeks for the other engine.
+
+---
+
+## 19. Key Takeaways
+
+1. **Utilization and hit rate determine cost** more than the choice of GPU or engine.
+2. **Paid prices fell by about 80% in 2026** according to one gateway's data, mainly through caching and open models, while GPU rents rose.
+3. **Agents make caching the most important economic lever,** a factor of 11 in the example.
+4. **Own operation rarely wins on price alone.** Data, own models, latency, and large volumes justify it.
+5. **Both engines are open source with companies behind them.** Keep your engine replaceable.
+6. **Models, engines, and chips are designed together.**
+7. **Calculate first.** This is the most valuable skill of the profession.
+
+---
+
+## 20. Source Pointers
+
+- DeepSeek API price list (December 2026); T. Jaigu, *The Falling Price of Tokens*, Requesty, December 2026.
+- PyTorch Foundation announcement on vLLM (May 2025); reports on Inferact (TechCrunch, 22 January 2026) and RadixArk (SiliconANGLE, 5 May 2026); CNCF project page of llm-d.
+- Company announcements and press reports on Fireworks AI (16 July 2026), Baseten (June 2026), Together AI (July 2026), Cerebras (May 2026).
+- **In this database:** File 11 §7, §29, and §30 (cost calculation), File 15 (agents, large systems), File 16 §13 and §14 (hardware prices, buy or rent), File 17 (frameworks), File 18 §12 (economics of adapters), File 19 §13 (cost levers).
