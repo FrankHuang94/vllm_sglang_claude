@@ -974,6 +974,8 @@ The gains are orders of magnitude from this database's examples and the cited so
 
 **How long does it take for a paper's idea to arrive in vLLM or SGLang?** Often three to twelve months for popular ideas, and sometimes days if the authors contribute code themselves.
 
+**Does disaggregation help batch jobs?** No. Nobody waits for individual tokens there, so interference costs nothing, and the transfer is an additional effort. Use unified servers with a large token budget.
+
 **Should I implement a paper myself?** Only if the bottleneck analysis shows a large effect for you, and if you can maintain the code across engine releases every few weeks. Otherwise, wait or contribute it upstream.
 
 **Which single development will change serving most?** Nobody knows. Three candidates: models whose cost per token does not depend on the context, agent interfaces that inform the scheduler, and racks with very fast on-chip memory for decoding.

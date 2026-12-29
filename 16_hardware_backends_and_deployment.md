@@ -1,240 +1,358 @@
-# Hardware Backends — NVIDIA, AMD, Intel, and Edge Deployment
+# Hardware for LLM Inference: Choosing, Comparing, and Deploying
 
-> **Standard reference file.** The hardware determines the rooflines (File 01 §2) that bound inference. This file surveys NVIDIA GPU generations (A100 → Blackwell), AMD ROCm/MI300X, Intel Gaudi, Apple Silicon, Groq, AWS Inferentia/Trainium, and edge deployment — their specs, software stacks, and inference suitability. Prerequisites: File 01 §2 (roofline), File 05 (distributed), File 10 §§7–8 (H100/MI300X kernels).
-
----
-
-## 1. NVIDIA GPU Generations for Inference
-
-NVIDIA dominates inference; knowing the generations and their trade-offs is essential for hardware selection.
-
-### 1.1 A100 SXM (Ampere, 2020)
-
-- 80 GB HBM2e at **2 TB/s**; **312 TFLOP/s BF16** (624 with sparsity); 6912 CUDA cores, 3rd-gen tensor cores.
-- No FP8 (INT8 for W8A8 quantization). NVLink 3.0 (~600 GB/s).
-- The prior-generation workhorse — solid inference, still widely deployed. PCIe and SXM variants (SXM has 2× the bandwidth). Cost: ~$10K new, less refurbished. Roofline ridge: `312/2 = 156` FLOP/byte (File 01 §2).
-
-### 1.2 H100 SXM5 (Hopper, 2022)
-
-- 80 GB HBM3 at **3.35 TB/s**; **989 TFLOP/s BF16** (1979 FP8 via Transformer Engine); 132 SMs, 4th-gen tensor cores.
-- FP8 (E4M3/E5M2), TMA, WGMMA, warp specialization (File 10 §§4, 21). NVLink 4.0 (900 GB/s).
-- The current inference standard — FP8 (2× compute, half weight bytes), high bandwidth (1.67× A100 decode), and the Hopper features FA-3/FlashInfer exploit (File 10 §7). Cost ~$30K. Ridge: `989/3.35 ≈ 295` BF16, ~590 FP8.
-
-### 1.3 H200 SXM (2024)
-
-- **141 GB HBM3e at 4.8 TB/s** (1.43× H100 bandwidth); same compute as H100.
-- The bandwidth/capacity upgrade: 1.43× H100 decode throughput (decode is bandwidth-bound, File 01 §2), more KV/larger models from 141 GB. Same kernels, faster memory (File 10 §28). Ideal for decode-heavy and long-context (more KV) workloads.
-
-### 1.4 GH200 (Grace Hopper Superchip)
-
-- 96 GB HBM3e (GPU) + 480 GB LPDDR5X (Grace CPU), NVLink-C2C at 900 GB/s CPU↔GPU → **624 GB unified memory**.
-- The large unified memory suits long-context inference (huge KV capacity) and CPU-offload scenarios (fast CPU↔GPU). Limited availability. The CPU-GPU coherent memory eases KV offloading (File 13 §3).
-
-### 1.5 B100/B200 (Blackwell, 2024/2025)
-
-- B200: **192 GB HBM3e at ~8 TB/s**; **~4500 TFLOP/s FP4**; NVLink 5.0 (1.8 TB/s); 2nd-gen Transformer Engine.
-- Adds **FP4** (E2M1) — 4-bit float for inference, 2× FP8 compute, with minor quality loss (File 10 §28). ~8 TB/s nearly doubles H100 decode bandwidth; NVLink 5.0 scales TP further. New FP4 kernels required. The next inference tier — 2× decode throughput vs H100 per GPU, FP4 for compute-bound prefill.
-
-### 1.6 L40S (Ada Lovelace, 2023)
-
-- 48 GB GDDR6; **864 TFLOP/s FP8**; PCIe (no SXM/NVLink).
-- Lower cost per GPU, suitable for medium models (13B–34B) or as cheaper decode hardware (disaggregation, File 15 §3). 8× L40S can compete with 2× H100 at lower cost for some inference. No NVLink limits TP efficiency (File 05 §2.6) — better for DP/smaller models.
-
-### 1.7 Selecting an NVIDIA GPU
-
-- **Decode-heavy / long context:** prioritize bandwidth/capacity → H200, GH200 (decode is bandwidth-bound).
-- **Prefill-heavy / compute:** prioritize FLOP/s and low precision → H100/B200 FP8/FP4.
-- **Cost-sensitive medium models:** L40S (cheaper, no NVLink — use DP).
-- **Frontier large models:** H100/B200 with NVLink for TP, lots of HBM.
-
-The roofline (File 01 §2) drives the choice: match the GPU's bandwidth (decode) and compute (prefill) to the workload's profile (File 11 §22).
+> **Audience & scope:** Everyone who has to buy, rent, or operate accelerators for inference. This file explains how to read data sheets, compares current hardware from NVIDIA, AMD, Google, AWS, and others, describes racks and SRAM-based systems, shows which engine supports what, and gives a procedure for choosing. Kernels are the subject of File 10, and cost models are continued in File 20.
+>
+> **Checked against:** Vendor specification pages, vLLM 0.36.0 and SGLang 1.0.1 documentation. Prices are market indications from December 2026. Last revised 2026-12-29.
 
 ---
 
-## 2. AMD ROCm and MI300X
+## 1. Four Numbers and Their Traps
 
-AMD's MI300X is the leading NVIDIA alternative for inference (File 10 §8).
+For inference, four properties of an accelerator count:
 
-- **Specs:** **192 GB HBM3 at 5.3 TB/s** (more capacity and bandwidth than H100); ~1307 TFLOP/s FP16, ~2614 FP8; CDNA3, 8 chiplets.
-- **Bandwidth advantage:** 5.3 TB/s vs H100's 3.35 (1.58×) → faster decode in principle (~1.2–1.4× realized, kernel maturity, File 10 §8.2). **192 GB capacity** (2.4× H100) fits 70B in FP16 on one GPU, or larger models on fewer GPUs (less TP overhead).
-- **Software (ROCm):** HIP (compile CUDA-style to AMD), RCCL (collectives), Triton on ROCm (portable kernels, File 10 §9), FlashAttention ROCm port. vLLM and SGLang have ROCm builds and AMD CI (File 10 §8.3).
-- **Performance:** ~85–90% of CUDA in LLM workloads (kernel maturity gap), but the capacity/bandwidth advantage offsets this for memory-bound large-model serving.
-- **The case for MI300X:** memory-bound, capacity-hungry inference (large models, long context, high concurrency) where the 192 GB and 5.3 TB/s shine, and where the Triton-based kernels (portable) are mature enough. The most credible NVIDIA alternative, supported in both engines.
-
----
-
-## 3. Intel Gaudi 2/3
-
-Intel's Habana Gaudi accelerators target AI inference (and training):
-
-- **Software:** SynapseAI SDK; vLLM Gaudi backend (Intel's `vllm-fork`); Intel's optimized Gaudi attention kernel; TGI-Gaudi. Gaudi-specific quantization (Intel Neural Compressor).
-- **Gaudi 3:** 128 GB HBM2e; performance competitive with A100-class at lower cost.
-- **The case:** cost-competitive with NVIDIA at the A100 tier, for organizations seeking NVIDIA alternatives. Limited community support vs NVIDIA/AMD — the software ecosystem is smaller, and the engines' Gaudi support is via Intel forks rather than mainline. A viable option for cost-sensitive deployments willing to use Intel's stack, but the ecosystem maturity lags NVIDIA/AMD.
-
----
-
-## 4. Apple Silicon (M-series)
-
-Apple Silicon enables capable *local* inference on Macs:
-
-- **Stack:** MLX (Apple's ML framework, File 17), llama.cpp Metal backend. **vLLM/SGLang do not support Apple Silicon** (Linux + CUDA/ROCm only) — Apple is a local-inference, not server-class, platform.
-- **Unified memory:** CPU and GPU share the same physical memory → simple memory management, no CPU↔GPU transfer. M2 Ultra has up to 192 GB unified memory — enough to hold large models (a 70B in 4-bit).
-- **Limits:** memory bandwidth (~800 GB/s, vs HBM3's 3+ TB/s) and compute (~27 TFLOP/s FP16 M2 Ultra vs 989 H100) are far below datacenter GPUs → suitable for local single-user inference of models up to ~70B (quantized), not high-throughput serving.
-- **The case:** local, private, single-user inference on a Mac — privacy (data stays local), no cloud cost, offline. The large unified memory is the distinguishing advantage (hold big models); the bandwidth/compute limits cap throughput. Part of the edge/local-inference regime (File 17), distinct from server-class serving.
-
----
-
-## 5. Groq LPU
-
-Groq's Language Processing Unit is a specialized inference accelerator (File 15 §22):
-
-- **Architecture:** deterministic execution, **SRAM-only (no DRAM)**, ~750 GB/s on-chip SRAM bandwidth. Latency-optimized.
-- **Performance:** very high single-stream token rates (~200K tokens/sec for LLaMA-2 7B, vs ~5K for H100 single-stream) — by keeping everything in fast SRAM, eliminating the DRAM bottleneck.
-- **Limits:** SRAM capacity is small, so models must fit in SRAM (small models, or many chips for large models — a 70B needs many LPUs). Proprietary compiler; closed API only (you use Groq's API, not self-host).
-- **The case:** latency-optimized inference (fastest tokens/sec for a single stream) for small-to-medium models — Groq's API offers very fast responses. The bet: SRAM-centric, deterministic hardware beats GPUs for low-latency inference (File 15 §22). Latency-optimized, not throughput-optimized (a GPU serves more concurrent users; Groq serves one user faster).
-
----
-
-## 6. AWS Inferentia and Trainium
-
-AWS's custom inference (Inferentia) and training (Trainium) chips:
-
-- **Stack:** Neuron SDK; `neuronx-cc` compiler (ahead-of-time compilation required — unlike dynamic PyTorch, the model is compiled to the chip, with caching of compiled models). vLLM Inferentia support (AWS-maintained fork).
-- **Inf2:** 384 GB HBM across 12 Inferentia2 chips.
-- **The case:** **2–3× cheaper per token than H100** for supported models on AWS — a cost advantage for AWS deployments willing to use the Neuron stack and accept the AOT-compilation constraint (compile each model, cache it). The catch: AOT compilation (less flexible than dynamic execution), AWS-only, and the Neuron ecosystem (smaller than CUDA). For cost-sensitive AWS inference of supported models, Inferentia offers real savings; the trade-off is the compilation workflow and ecosystem lock-in.
-
----
-
-## 7. The Edge/Local Inference Stack
-
-Distinct from server-class serving (vLLM/SGLang), edge/local inference (File 15 §23, File 17) runs on consumer devices:
-
-- **llama.cpp:** the reference CPU/edge engine — GGUF quantization (Q4_K_M etc., File 02 §11.5), Metal/CUDA/Vulkan backends, runs on laptops/phones/Raspberry Pi.
-- **Ollama:** llama.cpp-based, dead-simple local UX (`ollama run llama3`).
-- **MLC-LLM:** TVM-compiled to any device (iOS, Android, browser via WebGPU, File 17).
-- **Apple MLX:** Apple Silicon (§4).
-- **Constraints:** single-user (no continuous batching), memory-frugal (consumer RAM), battery/thermal (mobile), extreme quantization (4-bit and below). Prioritizes single-user latency and footprint, not multi-tenant throughput.
-- **The case:** privacy (local data), offline, no cloud cost, low latency (no network) — for on-device LLM features (autocomplete, local assistants). As small models improve (File 15 §23), edge inference grows, complementing cloud serving (large models for hard tasks, edge for private/offline/simple).
-
----
-
-## 8. Hardware Selection Framework
-
-Synthesizing into a selection framework:
-
-| Workload / Need | Hardware |
-|---|---|
-| Frontier large models, high throughput | H100/B200 (NVLink TP, FP8/FP4) |
-| Decode-heavy / long context | H200, GH200, MI300X (bandwidth/capacity) |
-| Large models on fewer GPUs (capacity) | MI300X (192 GB), B200 (192 GB) |
-| Cost-sensitive medium models | L40S, Gaudi 3 (cheaper) |
-| AWS cost optimization | Inferentia (2–3× cheaper, supported models) |
-| Lowest single-stream latency | Groq LPU (small-medium models) |
-| Local / private / offline | Apple Silicon, llama.cpp/Ollama (edge) |
-
-The decision drivers: the workload's roofline profile (decode-bound → bandwidth/capacity; prefill-bound → compute/FP8), the model size (capacity needs), the cost target, the ecosystem (NVIDIA most mature, others trade ecosystem for cost/specialization), and the deployment context (datacenter server vs edge device). NVIDIA's dominance comes from the combination (good hardware + the mature CUDA/engine ecosystem); the alternatives (AMD, Intel, AWS, Groq) compete on specific advantages (MI300X capacity, Inferentia cost, Groq latency) but trade ecosystem maturity. The choice is rarely just hardware specs — it's specs *plus* ecosystem (do the engines/kernels support it well?) *plus* cost *plus* deployment context. For most server-class GPU inference today, NVIDIA H100/H200 (with the mature vLLM/SGLang + FlashInfer + CUDA stack) is the default; MI300X is the credible alternative (capacity, if Triton kernels suffice); the specialized options (Inferentia, Groq) suit specific needs (AWS cost, latency).
-
----
-
-## 9. Memory Bandwidth and the Decode Roofline, Across GPUs
-
-The single most important hardware spec for inference is **memory bandwidth**, because decode is bandwidth-bound (File 01 §2). The decode step time is bounded by `weight_bytes / bandwidth` (File 02 §15.2), so decode throughput scales directly with bandwidth. Compare the generations for LLaMA-3 70B decode (FP8 weights, 70 GB, read once per step):
-
-- **A100 (2 TB/s):** min decode step ≈ `70 GB / 2 TB/s = 35 ms` (FP8) — wait, weights read shared across batch; the point is the per-step weight read is `35 ms` floor.
-- **H100 (3.35 TB/s):** ≈ `70/3.35 ≈ 21 ms` — 1.67× faster decode than A100.
-- **H200 (4.8 TB/s):** ≈ `70/4.8 ≈ 14.6 ms` — 1.43× faster than H100.
-- **MI300X (5.3 TB/s):** ≈ `70/5.3 ≈ 13.2 ms` — 1.58× faster than H100 (kernel maturity caps realized gains, §2).
-- **B200 (~8 TB/s):** ≈ `70/8 ≈ 8.75 ms` — ~2.4× faster than H100.
-
-This is why bandwidth is the headline decode spec: decode throughput tracks it almost linearly (the step time is the weight read). For decode-heavy workloads (chat, reasoning, File 11 §§13, 15), the bandwidth ranking (B200 > MI300X > H200 > H100 > A100) is roughly the decode-throughput ranking. The compute (FLOP/s) matters for prefill (compute-bound) but not decode — so a decode-heavy deployment should prioritize bandwidth (H200/MI300X/B200), while a prefill-heavy one (summarization, File 11 §14) values compute/FP8 (H100/B200). The roofline (File 01 §2) makes this precise: decode below the ridge point is bandwidth-bound (the GPU's bandwidth is the limit), prefill above is compute-bound (the GPU's FLOP/s is the limit) — and the hardware choice follows the workload's regime.
-
----
-
-## 10. Interconnect: NVLink, NVSwitch, and InfiniBand
-
-Beyond per-GPU specs, the **interconnect** determines multi-GPU efficiency (File 05):
-
-- **NVLink** (intra-node GPU↔GPU): 600 GB/s (3.0, A100), 900 GB/s (4.0, H100), 1.8 TB/s (5.0, Blackwell). Low latency — essential for tensor parallelism's frequent small AllReduces (File 05 §14). NVSwitch connects all GPUs in a node at full NVLink bandwidth (any-to-any).
-- **PCIe** (GPU↔GPU without NVLink): ~64 GB/s (5.0), higher latency — TP scales poorly over PCIe (File 05 §2.6, ~60–70% at TP=8 vs ~90% NVLink). GPUs without NVLink (L40S) are better for DP than TP.
-- **InfiniBand / RoCE** (inter-node): ~400 Gbps (50 GB/s), higher latency — for PP/EP across nodes (File 05 §8, §11), not TP (which needs NVLink's low latency).
-
-The interconnect tier (File 05 §8.1) dictates the parallelism placement: TP within NVLink nodes, PP/EP across InfiniBand. A GPU's NVLink presence and bandwidth are as important as its compute/bandwidth for multi-GPU serving — an H100 with NVSwitch scales TP=8 at ~90% efficiency; the same H100s on PCIe scale poorly. So hardware selection for multi-GPU includes the interconnect: NVLink/NVSwitch nodes for TP-heavy large-model serving, and the InfiniBand fabric for multi-node. The fabric must be configured correctly (NCCL over IB, GPUDirect RDMA, File 05 §15) — a misconfiguration silently degrades all collectives. The interconnect is the often-overlooked half of multi-GPU hardware: the GPUs do the compute, but the interconnect determines how efficiently they cooperate, and a fast GPU on a slow interconnect (PCIe TP) underperforms a balanced configuration.
-
----
-
-## 11. Total Cost of Ownership (TCO)
-
-Hardware selection ultimately comes down to **$/token** (File 11 §16, File 20 §economics), which depends on more than the GPU price:
-
-- **GPU cost:** purchase (A100 ~$10K, H100 ~$30K, B200 higher) or cloud hourly (~$2–4/GPU-hr for H100). 
-- **Throughput per GPU:** the goodput (File 11 §2) the GPU delivers for the workload — drives the $/token (cost / throughput).
-- **Power and cooling:** datacenter GPUs draw 400–700W; power is a real operating cost.
-- **Utilization:** the GPU must be well-utilized (70–85%, File 11 §29) — an expensive GPU at 30% utilization has poor $/token.
-- **Ecosystem/engineering cost:** a cheaper GPU (Gaudi, Inferentia) with a less-mature stack may need more engineering effort (forks, fewer optimizations) — a hidden cost.
-
-The TCO calculus: a more expensive GPU (H100) with higher throughput and a mature ecosystem may have *lower* $/token than a cheaper GPU (A100, or an alternative) with lower throughput or more engineering overhead. For example, H100's FP8 (2× throughput, File 10 §16.2) and mature kernels can make it cheaper per token than A100 despite the higher purchase price. Conversely, for memory-bound large-model serving, MI300X's 192 GB (fitting a model on one GPU, avoiding TP overhead) or Inferentia's cost advantage can win on $/token. The right hardware minimizes $/token *for the specific workload* (decode-bound → bandwidth; prefill-bound → compute; large model → capacity; cost-sensitive on AWS → Inferentia), accounting for throughput, price, power, utilization, and ecosystem. This is the hardware analog of the tuning methodology (File 11): measure the goodput per GPU for the workload, compute $/token, and choose the hardware (and configuration) that minimizes it. Hardware is not chosen on specs alone but on delivered $/token for the workload — which requires benchmarking the actual workload on the candidate hardware (File 11 §6), not just comparing datasheets.
-
----
-
-## 12. Precision Formats Across Hardware
-
-The supported precision formats (File 02 §11) vary by hardware and determine the quantization options:
-
-- **A100:** BF16/FP16, TF32, **INT8** (no FP8). W8A8 quantization uses INT8 (SmoothQuant, File 02 §11.3); W4A16 uses Marlin INT4 (File 10 §16.1). No FP8 path.
-- **H100/Ada (L40S):** adds **FP8** (E4M3/E5M2) via the Transformer Engine — 2× BF16 compute, the preferred low-precision path (File 02 §11.4). FP8 weights, activations, and KV.
-- **Blackwell (B200):** adds **FP4** (E2M1) — 2× FP8 compute, 4-bit float for inference (File 10 §28). The next precision tier.
-- **MI300X:** BF16/FP16, **FP8** (~2614 TFLOP/s), INT8. FP8 support comparable to H100.
-
-The precision support gates the quantization strategy: on A100, use INT8 W8A8 or W4A16 (no FP8); on H100/MI300X, prefer FP8 (cleaner, 2×, File 02 §11.4); on Blackwell, FP4 for further compute. So the hardware generation determines the best quantization (File 06 §12) — an A100 deployment uses INT8/W4A16, an H100 deployment uses FP8, a Blackwell deployment can use FP4. This couples hardware and quantization choices: the FP8 advantage of H100/MI300X over A100 (2× compute, half bytes, cleaner than INT8) is a reason to prefer them for quantization-heavy serving, and Blackwell's FP4 extends this. The trend (BF16 → FP8 → FP4, each generation adding a lower-precision format that doubles compute and halves bytes, File 10 §28) means each hardware generation enables more aggressive quantization — and the kernels (FP8 GEMM, FP4 GEMM) must follow to realize it (File 10 §16.3).
-
----
-
-## 13. H100 vs MI300X: A Detailed Comparison
-
-The two leading inference GPUs, compared in depth (File 10 §8):
-
-| Spec | H100 SXM5 | MI300X |
+| Property | Determines | Because |
 |---|---|---|
-| HBM capacity | 80 GB | 192 GB (2.4×) |
-| HBM bandwidth | 3.35 TB/s | 5.3 TB/s (1.58×) |
-| BF16/FP16 | 989 TFLOP/s | 1307 TFLOP/s |
-| FP8 | 1979 TFLOP/s | 2614 TFLOP/s |
-| Ecosystem | CUDA (most mature) | ROCm/HIP (~85–90%) |
-| Kernels | FlashInfer (native) | Triton (portable) |
+| Memory **bandwidth** | Decode speed | Each step reads weights and KV |
+| Memory **capacity** | Model size, number of concurrent users | Weights and KV must fit |
+| **Compute** in the precision you use | Prefill speed, MoE and MLA decoding | Matrix products |
+| **Interconnect** | How many devices work together well | Tensor and expert parallelism |
 
-**MI300X advantages:** 2.4× capacity (fit 70B FP16 on one GPU, larger models on fewer, less TP overhead), 1.58× bandwidth (faster decode in principle). For memory-bound, capacity-hungry serving (large models, long context, high concurrency), the memory wins.
+Data sheets present each of them as favourably as possible. Typical traps:
 
-**H100 advantages:** more mature ecosystem (CUDA, FlashInfer native, more optimizations, larger community), so realized performance is often closer to peak; broader feature support (some features land on NVIDIA first). The ecosystem maturity means H100 often delivers more of its theoretical performance.
+- **Sparse figures.** NVIDIA often states tensor performance "with sparsity", which assumes that half of the values are zero. LLM weights are not. H100's "3,958 TFLOPS FP8" are 1,979 dense. Always look for the footnote, and halve.
+- **Precision.** Peak values refer to the lowest precision. An FP4 figure is of no use to an FP8 model.
+- **Bidirectional bandwidth.** "NVLink 900 GB/s" means 450 in each direction.
+- **Per chip, module, server, or rack?** A rack with 1.4 exaFLOPS contains 72 packages.
+- **Announced versus shipped.** Rubin's memory bandwidth was announced at 22 TB/s per GPU, and the shipping product states 19.2.
 
-**The verdict:** MI300X is the credible alternative — its memory/bandwidth advantages are real and suit memory-bound large-model serving, but the ~85–90% kernel maturity (File 10 §8) and smaller ecosystem mean H100 is often the safer choice for getting peak performance. The gap narrows as ROCm/Triton kernels mature. For a deployment, the choice depends on: is the workload memory-bound (MI300X's capacity/bandwidth wins) and are the AMD kernels mature for your model (check)? If yes, MI300X can be cost-effective; if the workload needs the latest features or peak-of-peak performance, H100's ecosystem is the safer bet. Both are supported in vLLM/SGLang (File 10 §8.3), so the choice is workload-and-ecosystem-driven, and benchmarking the actual workload on both (File 11 §6) is the way to decide.
-
----
-
-## 14. Hardware Trends and the Trajectory
-
-The hardware trajectory (File 10 §28, File 15 §22) shapes the future of inference:
-
-- **Bandwidth growth:** A100 (2 TB/s) → H100 (3.35) → H200 (4.8) → B200 (~8) → future. Each generation's bandwidth increase directly speeds decode (bandwidth-bound, §9). Bandwidth is the inference-critical spec, and its growth makes decode progressively faster.
-- **Precision reduction:** BF16 → FP8 (Hopper) → FP4 (Blackwell) → possibly lower. Each doubles compute and halves bytes (with quality validation, File 06 §12). The precision trend makes both prefill (compute) and decode (bytes) faster, requiring matching kernels (File 10 §16.3, §28).
-- **Capacity growth:** 80 GB (H100) → 141 (H200) → 192 (B200, MI300X) → future. More capacity holds more KV (long context, concurrency) and larger models on fewer GPUs.
-- **Interconnect growth:** NVLink 600 → 900 → 1800 GB/s; larger NVLink domains. Scales TP further (File 05).
-- **Specialization:** Groq, Cerebras, Inferentia, and others target inference specifically (§§5–6, File 15 §22) — the bet that inference deserves purpose-built silicon, challenging GPU generality.
-
-The trends compound to drive inference cost down (File 01 §8): faster bandwidth (decode), lower precision (compute and bytes), more capacity (concurrency, larger models), faster interconnect (TP scaling). Each hardware generation, combined with the software advances (the engines, the kernels, the techniques of Files 03–15), lowers $/token. For the inference engineer, the hardware trajectory means: track the new generations (each shifts the optimal configuration — more bandwidth favors decode-heavy, more capacity enables less TP, new precision needs new kernels), and re-derive the optimal hardware/config for the workload as the hardware evolves (the roofline reasoning, File 01 §2, stays constant; the numbers shift). The hardware is the foundation the rooflines rest on, and its relentless improvement — alongside the software — is half the story of inference's order-of-magnitude cost reduction (File 01 §8, File 20 §economics). Understanding the hardware (its bandwidth, compute, capacity, precision, interconnect) and how it maps to the workload (via the roofline) is essential to hardware selection and to predicting how a new generation will affect a deployment — the hardware half of the inference-engineering discipline that the software half (Files 03–15) complements.
+**The ratio of compute to bandwidth** shows the character of a chip. H100 with FP8 has `1,979 / 3.35 = 591` operations per byte, H200 412, and the older A100 with BF16 156. With every generation since, compute has grown faster than bandwidth. *An algorithm that was balanced on A100 is limited by memory today.*
 
 ---
 
-## 15. Synthesis
+## 2. NVIDIA Data-Center GPUs
 
-Hardware sets the rooflines (File 01 §2) that bound inference, and its selection is a workload-driven, TCO-minimizing decision. NVIDIA dominates via the combination of strong hardware and the mature CUDA/engine/kernel ecosystem (H100 the current standard, H200/B200 the upgrades). AMD's MI300X is the credible alternative (capacity/bandwidth advantages, ~85–90% kernel maturity). Intel Gaudi, AWS Inferentia, and Groq offer specific advantages (cost, AWS savings, latency) trading ecosystem maturity. Apple Silicon and the edge stack (llama.cpp/Ollama/MLX) serve local/private inference, a distinct regime. The selection drivers are the workload's roofline profile (decode-bound → bandwidth/capacity; prefill-bound → compute/precision), the model size (capacity), the cost target (TCO/$/token), the ecosystem maturity, and the deployment context (server vs edge). The recurring lesson: hardware is chosen for delivered $/token on the workload, not specs alone — match the GPU's bandwidth/compute/capacity/precision/interconnect to the workload via the roofline, account for the ecosystem, and benchmark the actual workload (File 11 §6). The hardware trajectory (more bandwidth, lower precision, more capacity, faster interconnect) continuously improves inference economics, and tracking it — re-deriving the optimal hardware as generations evolve — is part of the inference engineer's ongoing work, grounded in the stable roofline reasoning that makes each new generation's impact predictable. Hardware and software together (this file and Files 03–15) determine inference cost and capability; mastery of both is the full discipline.
+All values dense, per GPU:
+
+| GPU | Year | Memory | Bandwidth | BF16 | FP8 | FP4 | NVLink (both directions) |
+|---|---|---|---|---|---|---|---|
+| A100 SXM | 2020 | 80 GB HBM2e | 2.0 TB/s | 0.31 PF | – | – | 600 GB/s |
+| H100 SXM | 2022 | 80 GB HBM3 | 3.35 TB/s | 0.99 PF | 1.98 PF | – | 900 GB/s |
+| H200 SXM | 2024 | 141 GB HBM3e | 4.8 TB/s | 0.99 PF | 1.98 PF | – | 900 GB/s |
+| B200 | 2025 | 180 GB HBM3e | 7.7 TB/s | about 2.3 PF | 4.5 PF | 9 PF | 1.8 TB/s |
+| B300 | 2025 | 288 GB HBM3e | 8 TB/s | about 2.3 PF | 4.5 PF | 13.5 PF | 1.8 TB/s |
+| Rubin | 2026 | 288 GB HBM4 | 19.2 TB/s | 4 PF | 17.5 PF | 35 PF | 3 TB/s |
+
+What each step meant for inference:
+
+**A100.** No FP8. Many kernels of today do not support it, or only in slow variants. It still serves small models at low prices.
+
+**H100.** FP8, asynchronous memory copies, and warp-group instructions, without which FlashAttention-3 would not exist (File 10 §7). The most widespread inference GPU, and the reference for examples in this database.
+
+**H200.** The same chip with 76% more memory and 43% more bandwidth. For decoding and long contexts, it is clearly better, and for prefill it is identical.
+
+**B200.** Two dies in one package. FP4 with block scaling (NVFP4) halves weights again. The package needs liquid cooling or generous air cooling.
+
+**B300.** More memory and more FP4 compute, at the expense of double precision. The bandwidth hardly changed. For decoding a model that already fits into B200, it is not faster. It holds more KV.
+
+**Rubin.** HBM4 more than doubles the bandwidth, the largest step in years for decoding. Sold primarily as a complete rack, in volume since autumn 2026.
+
+**GH200 and GB200** combine GPU and Arm CPU with 900 GB/s NVLink-C2C. For engines, this makes host memory much more valuable. Offloading KV is about seven times faster than via PCIe 5.0. Remember that containers need Arm builds.
 
 ---
 
-## 16. A Worked Hardware TCO Comparison
+## 3. Racks
 
-Quantify the TCO reasoning (§11) for serving a 70B model, decode-heavy chat workload, comparing A100 and H100.
+Since GB200 NVL72, NVIDIA's largest systems have been *racks* in which 72 GPUs form a single NVLink domain. Every GPU reaches every other one at full NVLink speed.
 
-- **A100 (BF16, ~$2/GPU-hr cloud):** 70B BF16 needs 140 GB → TP=2 (2× A100-80GB). Decode bound by 2 TB/s. Suppose the 2-GPU replica delivers ~4,000 output tok/s goodput. Cost: `2 × $2 / 4000 tok/s` → `$4/hr / 14.4M tok/hr ≈ $0.28/1M tokens`.
-- **H100 (FP8, ~$3.50/GPU-hr cloud):** 70B FP8 needs 70 GB → fits on 1 H100, or TP=2 for latency. Decode bound by 3.35 TB/s, FP8 (less bytes). Suppose 1 H100 delivers ~5,000 tok/s (FP8 + faster bandwidth). Cost: `$3.50 / 5000 tok/s` → `$3.50/hr / 18M tok/hr ≈ $0.19/1M tokens`.
+| Rack | Memory | Aggregate bandwidth | FP8 (dense) | Scale-up network |
+|---|---|---|---|---|
+| GB300 NVL72 | 20 TB | 576 TB/s | about 360 PF | 130 TB/s |
+| Vera Rubin NVL72 | 20.7 TB | about 1,400 TB/s | 1,260 PF | about 220 TB/s |
+| AMD Helios (72 × MI455X) | 31 TB | about 1,680 TB/s | 1,440 PF | 260 TB/s |
 
-Despite H100's higher hourly cost (~$3.50 vs $2), its **lower $/token** ($0.19 vs $0.28) wins — because FP8 (2× compute, half bytes) and higher bandwidth deliver more throughput per GPU, and FP8 fits the model on *one* GPU (no TP overhead) where A100 needs two. This is the TCO lesson (§11): the more expensive GPU can be cheaper per token via higher throughput and better precision support. The exact numbers depend on the workload and the actual benchmarked goodput (File 11 §6), but the principle holds — H100's FP8 and bandwidth often make it cheaper per token than A100 for 70B serving, despite the higher sticker price. The same analysis applied to MI300X (capacity fits 70B FP16 on one, high bandwidth) or Blackwell (FP4, ~8 TB/s) would show their $/token, and the cheapest-per-token option (for the workload) is the right choice — found by benchmarking goodput on each candidate and computing $/token, not by comparing sticker prices or datasheets. This worked comparison is the hardware instance of the cost-optimization discipline (File 11 §16): measure delivered throughput, compute $/token, choose the minimum — applied to hardware selection. The broader point: hardware decisions, like tuning decisions (File 11) and architecture decisions (File 02), are made by measurement against the goodput-per-dollar objective, grounded in the roofline — the same disciplined, quantitative approach applied at every layer of the inference stack, from kernel to cluster to hardware procurement. Whether choosing a kernel, a parallelism degree, a quantization scheme, or a GPU, the method is constant: reason from the roofline, measure the delivered goodput, and minimize $/token subject to the SLOs and quality bar — a unifying discipline that makes the many decisions of inference engineering coherent and tractable across the full stack from silicon to service. That coherence — one disciplined method spanning every decision — is what this database has aimed to build, and the hardware layer is where it grounds out in the physical machines that ultimately run every inference workload, generation after generation, each faster and more capable than the last but governed by the same enduring physics of bandwidth, compute, and memory capacity that the roofline model captures and that the inference engineer reasons from when selecting and deploying any hardware platform, today's or tomorrow's, server-class or edge, mainstream GPU or specialized accelerator, on-premises or in the cloud — the method transfers across them all, which is exactly what makes it worth mastering.
+**Who needs a rack?** Models with more than about one trillion parameters and wide expert parallelism (File 15 §21). A 70B model runs just as well on a server with eight GPUs. For it, a rack is merely a convenient way of buying 72 GPUs.
+
+**What changes in operation.** The unit of failure grows, power (120 kW and more) and liquid cooling become construction projects, and partial use must be planned: several models or replicas share the rack. Schedulers must know the topology. A replica whose GPUs are spread across two racks loses the advantage entirely.
+
+---
+
+## 4. Smaller NVIDIA Products
+
+| Product | Memory | Bandwidth | Compute (dense) | Suitable for |
+|---|---|---|---|---|
+| L40S | 48 GB GDDR6 | 0.86 TB/s | FP8 0.73 PF | Models of 7B to 14B, embeddings, vision |
+| RTX PRO 6000 Blackwell | 96 GB GDDR7 | 1.8 TB/s | FP4 about 2 PF | Models up to 120B MoE for small groups |
+| DGX Spark | 128 GB LPDDR5X | 0.27 TB/s | FP4 0.5 PF | Development, large MoE models for one person |
+| Jetson | up to 128 GB | below 0.3 TB/s | | Robots, devices |
+
+These cards have no NVLink. Tensor parallelism over PCIe costs more, though both engines support it. Their weakness is bandwidth: four L40S together reach the bandwidth of one H100 with four times the capacity.
+
+*MoE models fit them surprisingly well.* gpt-oss-120b reads only about 3 GB of active weights per token in FP4. On DGX Spark, that gives a theoretical limit of `273 / 3 = 90` tokens per second for a single user, while a dense 70B model in FP8 gets fewer than 4.
+
+---
+
+## 5. AMD
+
+| GPU | Memory | Bandwidth | FP8 dense | Remarks |
+|---|---|---|---|---|
+| MI300X (2023) | 192 GB HBM3 | 5.3 TB/s | 2.6 PF | Eight compute dies, eight HBM stacks |
+| MI355X (2025) | 288 GB HBM3e | 8 TB/s | about 5 PF | On a par with B200 on paper, more memory |
+| MI455X (2026) | 432 GB HBM4 | 23.3 TB/s | 20 PF | 72 per Helios rack, shipping since the second half of 2026 |
+
+AMD's constant argument is *memory*. MI300X held a 70B model in BF16 on a single GPU when competitors needed two.
+
+**Software** has become the smaller problem. ROCm wheels exist for vLLM, SGLang provides images, and both projects test on AMD hardware. RCCL replaces NCCL, HIP replaces CUDA, and AITER delivers tuned kernels (File 10 §23). The statement "AMD reaches 85 to 90% of CUDA performance", still found in many places, is meaningless in this generality. For some models AMD leads, and for others an important kernel is missing and the result is half. Public benchmarks such as InferenceX show both for current software versions.
+
+**Checklist for AMD:** Is *your* architecture in the list of tested models? Is there a tuned attention kernel for it? Does your quantization format work (FP8 and MXFP4 do, others often not)? Do LoRA and speculative decoding work in combination? One afternoon of testing answers this.
+
+---
+
+## 6. Google TPU
+
+| Chip | Memory | Bandwidth | FP8 | Remarks |
+|---|---|---|---|---|
+| Ironwood (TPU7x) | 192 GiB | 7.4 TB/s | 4.6 PF | Up to 9,216 chips in a pod |
+| TPU 8i | 288 GB | 8.6 TB/s | | For inference, with 384 MB SRAM on the chip |
+| TPU 8t | 216 GB | 6.5 TB/s | | For training |
+
+TPUs are available in Google Cloud and, increasingly, in partners' data centers. Programs are compiled in advance for fixed shapes, so engines pad to a few sizes. The first start takes long, because many variants have to be compiled. A persistent compile cache is mandatory.
+
+vLLM supports TPUs through a plugin (*tpu-inference*, which unites JAX and PyTorch models). SGLang offers two backends, SGL-JAX and SGLang-TorchTPU, the latter with its focus on Ironwood. Both cover popular models and lag behind the main projects in functions. Google's networks form a three-dimensional torus and not a switch. Collective operations between neighbours are cheap, and all-to-all over large distances is less so.
+
+---
+
+## 7. AWS Trainium and Inferentia
+
+| Chip | Memory | Bandwidth | FP8 |
+|---|---|---|---|
+| Inferentia2 (inf2, up to 12 chips) | 32 GB per chip | 0.8 TB/s per chip | – |
+| Trainium2 | 96 GB | 2.9 TB/s | |
+| Trainium3 | 144 GB | 4.9 TB/s | 2.52 PF |
+
+AWS now recommends Trainium for LLM inference. The name is misleading, and Inferentia2 is of interest only for small models. The *Neuron SDK* compiles models, and a vLLM plugin connects both. A decode system with SRAM, *Trainium3SR*, has been announced.
+
+The argument is price and availability inside AWS. The effort lies in the compiler: unusual models require work that would not arise on GPUs. Trainium is attractive if you run a *few standard models in large volume* on AWS, and less so if you change models every month.
+
+---
+
+## 8. SRAM-Based Systems
+
+HBM delivers a few terabytes per second. On-chip SRAM delivers a hundred times as much and holds a hundredth.
+
+**Groq and NVIDIA LPX.** Groq's processors (LPU) keep all weights in SRAM and execute a plan fixed at compile time. Following a license agreement at the end of 2025, NVIDIA offers the technology as *Groq 3 LPX*: 256 LPUs per rack, each with 500 MB of SRAM at 150 TB/s. In total, 128 GB at 40 PB/s, plus 12 TB of DDR5. The rack is connected to a Vera Rubin NVL72, and both compute *every layer jointly* during decoding.
+
+**Cerebras** uses an entire wafer as one chip with 44 GB of SRAM. It is offered mainly as a service.
+
+**What are they good for?** The time for one step is limited by reading the weights. If 60 GB of active weights are spread over a rack with 40 PB/s, reading takes 1.5 µs and is no longer the limit. Communication and dependencies are. Such systems deliver *thousands* of tokens per second to a single user, several times the best that GPUs can do.
+
+**What does it cost?** 128 GB per rack do not hold a trillion-parameter model. KV and most of the weights must live elsewhere, hence the coupling with GPUs. Throughput per dollar is lower than on GPUs with large batches. The market is the *fast tier*: coding agents, voice, and trading, where customers pay several times the price for speed.
+
+(Statements such as "Groq has 750 GB/s on-chip memory", still found on the web, confuse terabytes with gigabytes or generations with one another.)
+
+---
+
+## 9. Intel, Huawei, and Others
+
+**Intel.** Gaudi 3 has 128 GB of HBM2e at 3.7 TB/s. The vLLM plugin is maintained, and the product line has no direct successor. Intel's plans concentrate on GPUs: *Crescent Island*, with 160 GB of LPDDR5X, is intended for inexpensive inference. Buy Gaudi today only with a clear view of its remaining life.
+
+**Huawei Ascend.** In China, it is the most important alternative to NVIDIA. The 950 generation separates the phases: 950PR for prefill, with about 1 PF FP8 and 1.4 to 1.6 TB/s, and 950DT for decoding, with 144 GB at about 4 TB/s according to the manufacturer. Both engines support Ascend, vLLM through the *vllm-ascend* plugin and SGLang through its own backend. Many Chinese models are optimized for Ascend from the day of their release.
+
+**Further plugins** exist for Cambricon, Moore Threads, IBM Spyre, Rebellions, and others.
+
+**CPUs.** Servers with AMX and fast memory reach 0.5 TB/s and are enough for small models, embeddings, and batch work at night. Both engines have CPU backends. For large MoE models on CPU plus GPU, *KTransformers* and paged experts in SGLang are the usual ways (File 09 §26).
+
+---
+
+## 10. Local Machines
+
+**Apple.** Mac Studio with M5 Ultra offers up to 512 GB of unified memory at 1.2 TB/s, and M5 Max 614 GB/s. GPU and CPU share it without copies. Large MoE models that would otherwise require a server run on a desk, at the speed for *one* person. Prefill was the weak point, and the neural accelerators in the M5 GPU improve it considerably.
+
+**Software.** *llama.cpp* and tools based on it (Ollama, LM Studio) dominate, together with Apple's own *MLX*. vLLM is available through the *vllm-metal* plugin and SGLang through its MLX backend. They pay if an application needs the same API and several concurrent agents.
+
+**When is local operation sensible?** For privacy, development, work without a network, and curiosity. Rarely for cost. A machine for $10,000 that answers one user at 40 tokens per second produces, at full use, 100 million tokens per month. An API sells that many from a small open model for about a hundred dollars.
+
+---
+
+## 11. Software Support
+
+As of December 2026:
+
+| Hardware | vLLM | SGLang | TensorRT-LLM |
+|---|---|---|---|
+| NVIDIA from Hopper | Core | Core | Core |
+| NVIDIA Ampere | Mostly | Mostly | Yes, without FP8 |
+| AMD MI300, MI350 series | Core | Core | – |
+| Google TPU | Plugin | Separate backends | – |
+| AWS Trainium | Plugin | – | – |
+| Intel Gaudi | Plugin | – | – |
+| Intel GPU | Core, basic functions | Backend | – |
+| Huawei Ascend | Plugin | Backend | – |
+| Apple | Plugin | MLX backend | – |
+| CPU | Core | Backend | – |
+
+"Core" means: tested in the main repository on every change. "Plugin" means its own repository, its own release schedule, and usually one to three months of delay for new functions.
+
+**The practical question is never "is it supported?"** but "which *functions* are supported for my model?" Prefix caching, FP8 KV, speculative decoding, LoRA, multimodal input, structured output, disaggregation: ask for each one, in *combination*. The matrix for plugins has many gaps.
+
+---
+
+## 12. A Comparison by Calculation
+
+Llama-3.3-70B in FP8 at average context lengths of 2,150 tokens. We assume 60% of peak bandwidth and compute *for every device*. TPOT is limited to 50 ms.
+
+| Unit | Concurrent streams | Limited by | Decode tokens/s | Prefill tokens/s | Step for one user |
+|---|---|---|---|---|---|
+| 2 × H100 | 211 | Memory | 5,900 | 17,000 | 17 ms |
+| 1 × H200 | 161 | Memory | 3,700 | 8,500 | 24 ms |
+| 1 × B200 | 263 | Memory | 7,500 | 19,300 | 15 ms |
+| 1 × B300 | 483 | Latency | 9,700 | 19,300 | 15 ms |
+| 1 × Rubin | 545 | Memory | 23,600 | 75,000 | 6 ms |
+| 1 × MI300X | 253 | Latency | 5,100 | 11,100 | 22 ms |
+| 1 × MI355X | 483 | Latency | 9,700 | 21,400 | 15 ms |
+| 1 × Ironwood | 331 | Memory | 7,900 | 19,700 | 16 ms |
+| 1 × Trainium3 | 169 | Memory | 3,800 | 10,800 | 24 ms |
+| 4 × L40S | 96 | Latency | 1,900 | 12,400 | 34 ms |
+
+What can be read from it:
+
+- **One B200 beats two H100.** The two H100 hold fewer streams *and* need tensor parallelism, whose cost is not even included here.
+- **B300 improves only what memory limits.** Streams rise from 263 to 483 and tokens by 29%.
+- **MI355X and B300 are equal on paper.** Software and price decide.
+- **Rubin is limited by memory capacity** for this model. Its bandwidth would carry 1,400 streams.
+- **Four L40S** are a bad decode machine and a respectable prefill machine.
+
+*The equal efficiency of 60% is an assumption and not a result.* Replace it by measurements, because the actual ranking depends on them. The table shows what is possible, and File 11 shows how to find out what is real.
+
+---
+
+## 13. Price per Resource
+
+Rental prices per GPU and hour in December 2026, mid-range of public indices. They rose during 2026, against the trend of earlier years.
+
+| | $/hour | $ per TB/s | $ per PF FP8 | $ per 100 GB |
+|---|---|---|---|---|
+| H100 | 3.00 | **0.90** | **1.52** | 3.75 |
+| H200 | 5.00 | 1.04 | 2.53 | **3.55** |
+| B200 | 8.40 | 1.09 | 1.87 | 4.67 |
+| B300 | 10.60 | 1.32 | 2.36 | 3.68 |
+
+Surprisingly, the oldest GPU is cheapest per unit of bandwidth and compute. This is no contradiction to the enthusiasm for new hardware:
+
+- **Latency.** Two H100 are not one faster GPU. If you need 15 ms per token, no number of cheap GPUs helps beyond a certain TP degree.
+- **FP4.** With an FP4 model, B200 doubles its effective bandwidth for weights and has twice the compute, and its price per unit is halved.
+- **Large models.** Few GPUs with much memory mean less communication.
+- **Power and space.** Those who own data centers count tokens per watt, and there each generation wins by a factor of two or more.
+
+With the chat workload and the table in §12, one million output tokens (including their prompts) cost $0.94 on H100, $1.12 on B200, $1.32 on B300, and $1.47 on H200, at full utilization and in FP8. *For a 70B model in FP8 without strict latency targets, H100 is still a rational choice in December 2026.* With FP4 or an MoE model, the order changes.
+
+---
+
+## 14. Buy, Rent, or Use an API?
+
+**An API** if you need fewer than about one replica's worth of tokens, or if demand fluctuates strongly. Utilization is somebody else's problem.
+
+**Rent** if you need control over model, data, or latency, and your demand changes within a year. Mix commitments (cheap, for the base) with on-demand capacity (for the peak).
+
+**Buy** if your demand is stable for three years and you can operate data centers. A calculation for a server with eight H200:
+
+| | Per year |
+|---|---|
+| Purchase of $300,000 over 4 years | $75,000 |
+| Power: 8 kW with cooling at $0.10 per kWh | $7,000 |
+| Space, network, spare parts | $20,000 |
+| Share of staff | $25,000 |
+| **Sum** | **$127,000** |
+| Per GPU and hour at 100% availability | **$1.81** |
+| Rent for comparison | $5.00, or $350,000 per year |
+
+(Illustrative figures.) Buying appears to cost a third. But rent ends when you want it to. If the hardware is used at only 40%, the effective price is $4.53, and technological progress devalues it: whoever bought A100 in 2022 for four years was unable to use FP8 at all.
+
+---
+
+## 15. Test Before You Commit
+
+A procedure for two weeks:
+
+1. **Define the workload** from logs: lengths, hit rate, arrival pattern (File 11 §15 and §16).
+2. **Calculate** a table like §12 for your model. Exclude hardware that cannot meet the target even in theory.
+3. **Rent one unit** of each of the two or three remaining candidates. A few hundred dollars protect against a decision worth millions.
+4. **Check correctness first:** an evaluation set and a comparison of log-probabilities. Kernels for rare combinations occasionally return wrong results.
+5. **Measure decode bandwidth and prefill rate** separately (File 11 §4), and compare them with the calculation. Below 40% efficiency, a kernel is missing.
+6. **Load curve** with your workload and your SLO, with all features that you will need.
+7. **Operation:** start-up time, driver updates, monitoring, behaviour after an error.
+8. **Compute the price** per million tokens at *your* average utilization.
+
+**Negotiate with the results.** Suppliers of alternatives often help with tuning and deliver patches within days if they see a serious customer with a reproducible benchmark.
+
+---
+
+## 16. Deployment Notes
+
+**Topology.** `nvidia-smi topo -m` shows which GPUs, network cards, and CPU sockets belong together. A process bound to the wrong socket loses transfer speed. In virtual machines, check that GPU-direct RDMA is really active.
+
+**Drivers and containers.** The host needs only the driver and the container toolkit, and the CUDA libraries are in the image. A new image can require a newer driver. Update drivers before engines, node by node.
+
+**Shared memory.** Multi-process engines need a large `/dev/shm`. Containers default to 64 MB. Set `--ipc=host` or a sufficient size.
+
+**Partitioning.** MIG divides a GPU into isolated parts, which is good for small models and embeddings. Two engines on one GPU without MIG disturb each other.
+
+**Health.** Watch ECC errors, temperature, clock reductions, and NVLink errors. A single throttled GPU slows down its entire TP group, and the symptom is "replica 7 is 20% slower than the others". Run a two-minute test before a node takes up service.
+
+**Power limits.** File 11 §30 showed that decoding loses little speed with less power.
+
+**Storage.** A 700 GB model at 2 GB/s takes six minutes to load. Local NVMe drives in RAID deliver 20 GB/s and more. Fast weight loading from a neighbour is described in File 19.
+
+---
+
+## 17. Which Hardware for Which Task?
+
+| Task | Reasonable first candidate | Reason |
+|---|---|---|
+| Models up to 14B, moderate load | L40S, RTX PRO 6000, a MIG slice | Price |
+| 30B to 120B, MoE, FP4 | B200, RTX PRO 6000 | FP4 |
+| 70B dense, chat | H100 pairs, B200, MI355X | Bandwidth per dollar |
+| Long contexts | B300, MI355X, H200 | Capacity |
+| 700B MoE | 8 × B300, 8 × MI355X | Fits into one server |
+| Over 1.5T MoE | NVL72, Helios | Wide EP |
+| Extreme speed per user | LPX, Cerebras (as a service) | SRAM |
+| Embeddings, reranking | L40S, older GPUs | Compute, no KV |
+| Batch at night | Whatever is idle | |
+| Few models, high volume, in a cloud | TPU, Trainium | Price, availability |
+| Local, one person | Mac Studio, DGX Spark | Capacity |
+
+---
+
+## 18. Frequently Asked Questions
+
+**Is NVIDIA the only safe choice?** It is the choice with the fewest surprises. AMD is a realistic alternative for mainstream models, and TPU for users of Google Cloud with staff for it. A second supplier also improves your negotiating position.
+
+**Can I mix GPU types in one replica?** Do not. The slowest one sets the pace. Different types in different replicas behind one router are fine if the router considers their capacity.
+
+**How many tokens per second does GPU X deliver?** Without model, precision, lengths, and latency target, there is no answer. With them, §12 gives an upper bound in one minute.
+
+**Should I wait for the next generation?** There will always be one. Calculate whether your present need pays for itself within 12 to 18 months. If not, rent.
+
+**Is water cooling unavoidable?** For racks, yes. Eight-GPU servers with air cooling still exist up to the B300 class, at considerable noise and power.
+
+**Will CPUs or phones take over inference?** For small models on personal data, partly. Large models need bandwidth, and bandwidth costs power.
+
+---
+
+## 19. Key Takeaways
+
+1. **Bandwidth for decoding, compute for prefill, capacity for users and context.** Read data sheets dense and in your precision.
+2. **Memory grew more slowly than compute** until HBM4. Rubin and MI455X change the picture.
+3. **Racks are for giant MoE models.** Everything else runs on servers.
+4. **SRAM systems buy speed per user,** not cheap tokens.
+5. **Support is a matrix of model × feature × hardware.** Test your cell.
+6. **The oldest GPU can be the cheapest** per token when latency is not critical, and utilization outweighs the choice of GPU.
+7. **Rent, measure, then decide.**
+
+---
+
+## 20. Source Pointers
+
+- **NVIDIA:** product pages for A100, H100, H200, L40S, DGX B300, GB300 NVL72, Vera Rubin NVL72, LPX, RTX PRO 6000, DGX Spark.
+- **AMD:** Instinct MI300X, MI355X, MI455X. **Google:** Cloud TPU documentation (TPU7x, TPU 8). **AWS:** Trainium and Inf2 pages. **Apple:** Mac Studio announcement, August 2026.
+- **Software:** vLLM installation guide and plugin documentation; SGLang hardware platform guides; InferenceX by SemiAnalysis.
+- **In this database:** File 01 (roofline), File 05 (parallelism), File 10 §23 (AMD kernels), File 11 (measuring, cost), File 15 §6 and §21 (mixed hardware, racks), File 19 (operation), File 20 (market).
